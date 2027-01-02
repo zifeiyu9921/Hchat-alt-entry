@@ -3,6 +3,7 @@ package h.Hchat.hooks.items.floatingchattopbar
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color as AndroidColor
 import android.graphics.drawable.ColorDrawable
@@ -53,6 +54,8 @@ import h.Hchat.ui.miuix.liquid.ChatBackdropBand
 import h.Hchat.ui.miuix.liquid.ChatEmbeddedComposeOwner
 import h.Hchat.ui.miuix.liquid.ChatFooterChromeCoordinator
 import h.Hchat.ui.miuix.liquid.ChatLiquidGlassParams
+import h.Hchat.ui.miuix.liquid.LiquidGlassCardDrawable
+import h.Hchat.ui.miuix.liquid.LiquidGlassCardStyle
 import h.Hchat.ui.miuix.liquid.chatLiquidGlassBackground
 import h.Hchat.ui.miuix.liquid.chatLiquidGlassDropShadow
 import h.Hchat.ui.miuix.liquid.rememberChatFallbackSurfaceBrush
@@ -75,11 +78,23 @@ private data class TopBarGlassCapsule(
     val top: Int,
     val right: Int,
     val bottom: Int,
-    val cornerRadiusPx: Float
+    val cornerRadiusPx: Float,
+    val alpha: Float = 1f
 ) {
     val width: Int get() = (right - left).coerceAtLeast(0)
     val height: Int get() = (bottom - top).coerceAtLeast(0)
 }
+
+private data class BannerOverlayTarget(
+    val parent: ViewGroup,
+    val root: View,
+    val fullWidth: Boolean
+)
+
+private data class ResolvedBannerCard(
+    val view: View,
+    val fullWidth: Boolean
+)
 
 private data class ChatTopBarViewRefs(
     val chatFooter: ViewGroup,
@@ -152,6 +167,7 @@ internal class FloatingChatTopBarController(
     private var observedContentRef: WeakReference<View>? = null
     private val observedBannerViews = WeakHashMap<View, Boolean>()
     private var activeBannerCardRefs: List<WeakReference<View>> = emptyList()
+    private var lastBannerHostLeftInWindow = Int.MIN_VALUE
     private var lastBannerHostTopInWindow = Int.MIN_VALUE
     private var lastBannerCardTopsSignature = 0
 
@@ -172,6 +188,9 @@ internal class FloatingChatTopBarController(
     private val styledBannerCards = WeakHashMap<View, Boolean>()
     private val savedCardBgColors = WeakHashMap<View, Any?>()
     private val savedCardElevations = WeakHashMap<View, Float>()
+    private val savedBannerForegrounds = WeakHashMap<View, Drawable?>()
+    private val savedBannerBgTints = WeakHashMap<View, ColorStateList?>()
+    private val savedBannerRightMargins = WeakHashMap<View, Int>()
     private val hiddenBannerDividers = WeakHashMap<View, Int>()
     private var hiddenDividerRef: WeakReference<View>? = null
     private var originalDividerVisibility: Int? = null
@@ -511,14 +530,21 @@ internal class FloatingChatTopBarController(
         if (activeBannerCardRefs.isNotEmpty()) {
             if (!bannerHost.isAttachedToWindow || bannerHost.visibility != View.VISIBLE) return false
             bannerHost.getLocationInWindow(tmpBannerHostLoc)
-            if (tmpBannerHostLoc[1] != lastBannerHostTopInWindow) return false
+            if (tmpBannerHostLoc[0] != lastBannerHostLeftInWindow ||
+                tmpBannerHostLoc[1] != lastBannerHostTopInWindow
+            ) {
+                return false
+            }
             var sig = 17
             for (ref in activeBannerCardRefs) {
                 val c = ref.get() ?: return false
                 if (!isVisibleOnScreen(c)) return false
                 c.getLocationInWindow(tmpLoc)
+                sig = sig * 31 + tmpLoc[0]
                 sig = sig * 31 + tmpLoc[1]
+                sig = sig * 31 + c.width
                 sig = sig * 31 + c.height
+                sig = sig * 31 + (c.alpha * 100f).roundToInt()
             }
             if (sig != lastBannerCardTopsSignature) return false
         }
@@ -652,6 +678,8 @@ internal class FloatingChatTopBarController(
             savedTranslationZ.isNotEmpty() || savedOutlineProviders.isNotEmpty() ||
             savedStatusBarLayouts.isNotEmpty() || styledBannerCards.isNotEmpty() ||
             savedCardBgColors.isNotEmpty() || savedCardElevations.isNotEmpty() ||
+            savedBannerForegrounds.isNotEmpty() || savedBannerBgTints.isNotEmpty() ||
+            savedBannerRightMargins.isNotEmpty() ||
             hiddenBannerDividers.isNotEmpty() || hiddenDividerRef != null
         ChatFooterChromeCoordinator.clearTopBar(chatFooter)
         if (!hadMutations) return
@@ -1059,7 +1087,7 @@ internal class FloatingChatTopBarController(
         val maxListCoverExtraPx = (140f * density).roundToInt()
         val maxNaturalTopPx = (64f * density).roundToInt()
         val matched = HashSet<View>()
-        val wideBanners = ArrayList<Pair<ViewGroup, ViewGroup>>(2)
+        val overlayTargets = ArrayList<BannerOverlayTarget>(3)
         var anyBannerMarginMutated = false
 
         fun shiftContainer(container: ViewGroup?, baseOffsetPx: Int): Int {
@@ -1086,10 +1114,12 @@ internal class FloatingChatTopBarController(
                     child.layoutParams = lp
                     anyBannerMarginMutated = true
                 }
-                if (child is ViewGroup && container.width > 0 && child.width >= (container.width * 0.55f).roundToInt()) {
+                if (container.width > 0 && child.width >= (container.width * 0.55f).roundToInt()) {
                     val coverAddition = (child.height + gapPx).coerceAtMost(maxListCoverExtraPx)
                     extraWideBannerPx = maxOf(extraWideBannerPx, coverAddition)
-                    wideBanners.add(container to child)
+                    overlayTargets.add(BannerOverlayTarget(container, child, fullWidth = true))
+                } else if (isRightFloatingMessagePill(container, child, density)) {
+                    overlayTargets.add(BannerOverlayTarget(container, child, fullWidth = false))
                 }
             }
             return extraWideBannerPx
@@ -1117,7 +1147,7 @@ internal class FloatingChatTopBarController(
         updateTopBannerGlass(
             actionBar = actionBar,
             capsuleBottomLocal = capsuleBottomLocal,
-            wideBanners = wideBanners,
+            overlayTargets = overlayTargets,
             anyBannerMarginMutated = anyBannerMarginMutated,
             config = config,
             density = density
@@ -1125,55 +1155,204 @@ internal class FloatingChatTopBarController(
         return hostWideBannerPx + contentWideBannerPx
     }
 
+    private fun isRightFloatingMessagePill(
+        container: ViewGroup,
+        view: View,
+        density: Float
+    ): Boolean {
+        if (!isVisibleOnScreen(view)) return false
+        val containerW = container.width
+        if (containerW <= 0) return false
+        val minW = (48f * density).roundToInt()
+        val maxW = (containerW * 0.58f).roundToInt()
+        val minH = (22f * density).roundToInt()
+        val maxH = (58f * density).roundToInt()
+        if (view.width !in minW..maxW || view.height !in minH..maxH) return false
+        val flp = view.layoutParams as? FrameLayout.LayoutParams
+        val hGravity = (flp?.gravity ?: Gravity.NO_GRAVITY) and Gravity.HORIZONTAL_GRAVITY_MASK
+        val isRightGravity = hGravity == Gravity.RIGHT || hGravity == Gravity.END
+        val refRightW = (view.parent as? ViewGroup)?.width?.takeIf { it > 0 } ?: containerW
+        val nearRightEdge = view.right >= refRightW - (42f * density).roundToInt()
+        if (!isRightGravity && !nearRightEdge) return false
+        if (!hasAnyVisibleBannerText(view)) return false
+        if (styledBannerCards.containsKey(view) || isCardView(view) || hasOpaqueOrRoundedBackground(view)) {
+            return true
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                val c = view.getChildAt(i)
+                if (isVisibleOnScreen(c) &&
+                    (styledBannerCards.containsKey(c) || isCardView(c) || hasOpaqueOrRoundedBackground(c))
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun adjustFloatingRightPillLayout(
+        card: View,
+        container: ViewGroup,
+        edgeInsetPx: Int,
+        density: Float
+    ): Boolean {
+        var mutated = false
+        val lp = card.layoutParams as? ViewGroup.MarginLayoutParams
+        if (lp != null) {
+            val savedRight = savedBannerRightMargins.getOrPut(card) { lp.rightMargin }
+            val desiredRight = maxOf(savedRight, edgeInsetPx)
+            val nearScreenEdge = card.right >= container.width - edgeInsetPx + (2f * density).roundToInt()
+            if ((nearScreenEdge || lp.rightMargin != desiredRight) && lp.rightMargin < desiredRight) {
+                lp.rightMargin = desiredRight
+                if (lp.marginEnd < desiredRight) {
+                    lp.marginEnd = desiredRight
+                }
+                card.layoutParams = lp
+                mutated = true
+            }
+        }
+        // Symmetrize horizontal padding so text & arrow sit centered inside the full-pill capsule
+        // instead of hugging the formerly-flat right screen edge.
+        val minPadPx = (12f * density).roundToInt()
+        val curL = card.paddingLeft
+        val curR = card.paddingRight
+        val targetPad = maxOf(minPadPx, minOf(maxOf(curL, curR), (18f * density).roundToInt()))
+        if (curL < minPadPx || curR < minPadPx || kotlin.math.abs(curL - curR) > (3f * density).roundToInt()) {
+            savePaddingIfNeeded(card)
+            card.setPadding(targetPad, card.paddingTop, targetPad, card.paddingBottom)
+            mutated = true
+        }
+        return mutated
+    }
+
+    private fun applyFallbackLiquidCardBackground(
+        card: View,
+        backdropSource: ViewGroup?,
+        config: FloatingChatTopBarConfig,
+        density: Float
+    ) {
+        val style = LiquidGlassCardStyle(
+            glassEnabled = config.glassEnabled,
+            cornerRadiusDp = config.cornerRadius,
+            blurRadiusDp = config.blurRadius,
+            bgAlpha = config.glassAlpha,
+            refractionDp = config.refraction,
+            dispersion = config.dispersion,
+            isDark = isDarkState,
+            insetLeftDp = 0,
+            insetTopDp = 0,
+            insetRightDp = 0,
+            insetBottomDp = 0,
+            shadowEnabled = false,
+            uniformWhiteBorder = true
+        )
+        val existing = card.background
+        if (existing is LiquidGlassCardDrawable) {
+            existing.updateStyle(style)
+        } else {
+            val pl = card.paddingLeft
+            val pt = card.paddingTop
+            val pr = card.paddingRight
+            val pb = card.paddingBottom
+            card.background = LiquidGlassCardDrawable(
+                hostViewRef = WeakReference(card),
+                initialBackdropSourceRef = backdropSource?.let(::WeakReference),
+                initialStyle = style,
+                density = density
+            )
+            card.setPadding(pl, pt, pr, pb)
+        }
+    }
+
     private fun updateTopBannerGlass(
         actionBar: ViewGroup,
         capsuleBottomLocal: Int,
-        wideBanners: List<Pair<ViewGroup, ViewGroup>>,
+        overlayTargets: List<BannerOverlayTarget>,
         anyBannerMarginMutated: Boolean,
         config: FloatingChatTopBarConfig,
         density: Float
     ) {
-        if (wideBanners.isEmpty()) {
+        if (overlayTargets.isEmpty()) {
             hideBannerGlassOverlay()
             return
         }
-        val targetParent = wideBanners.firstOrNull { (parent, _) ->
-            parent is FrameLayout || parent is RelativeLayout
-        }?.first
+        val targetParent = overlayTargets.firstOrNull { target ->
+            target.parent is FrameLayout || target.parent is RelativeLayout
+        }?.parent
         if (targetParent == null) {
             hideBannerGlassOverlay()
             return
         }
 
-        val matchingBanners = wideBanners.filter { it.first === targetParent }.map { it.second }
-        val cardViews = ArrayList<View>(matchingBanners.size)
-        matchingBanners.forEach { bannerRoot ->
-            observeBannerView(bannerRoot)
-            collectVisualBannerCards(bannerRoot, targetParent.width, density, cardViews)
+        val edgeInsetPx = (config.sideMargin * density).roundToInt().coerceAtLeast((2f * density).roundToInt())
+        val matchingTargets = overlayTargets.filter { it.parent === targetParent }
+        val otherContainerTargets = overlayTargets.filter { it.parent !== targetParent }
+
+        val resolvedCards = ArrayList<ResolvedBannerCard>(matchingTargets.size)
+        matchingTargets.forEach { target ->
+            observeBannerView(target.root)
+            collectVisualBannerCards(
+                bannerRoot = target.root,
+                container = targetParent,
+                expectFullWidth = target.fullWidth,
+                density = density,
+                out = resolvedCards
+            )
         }
-        if (cardViews.isEmpty()) {
+
+        // Style any secondary-container floating pill (e.g. top-right unread pill inside
+        // ChattingContent when a pinned notice simultaneously occupies contentHost) using
+        // matching LiquidGlassCardDrawable so both overlays stay consistently styled.
+        var pillLayoutMutated = false
+        otherContainerTargets.forEach { target ->
+            val secondaryCards = ArrayList<ResolvedBannerCard>(1)
+            collectVisualBannerCards(
+                bannerRoot = target.root,
+                container = target.parent,
+                expectFullWidth = target.fullWidth,
+                density = density,
+                out = secondaryCards
+            )
+            secondaryCards.forEach { resolved ->
+                val card = resolved.view
+                observeBannerView(card)
+                styledBannerCards[card] = true
+                clearBannerCardSurface(card, density)
+                if (!resolved.fullWidth && adjustFloatingRightPillLayout(card, target.parent, edgeInsetPx, density)) {
+                    pillLayoutMutated = true
+                }
+                applyFallbackLiquidCardBackground(card, refsCache?.chattingContent, config, density)
+            }
+        }
+
+        if (resolvedCards.isEmpty()) {
             hideBannerGlassOverlay()
             return
         }
 
         // Mount bannerHost inside targetParent strictly below the earliest banner child so
         // glass renders above scrolling chat messages and strictly behind banner text/icons.
-        val minBannerIdx = matchingBanners.mapNotNull { banner ->
-            targetParent.indexOfChild(banner).takeIf { it >= 0 }
+        val minBannerIdx = matchingTargets.mapNotNull { target ->
+            targetParent.indexOfChild(target.root).takeIf { it >= 0 }
         }.minOrNull() ?: 0
         val justMounted = bannerHost.parent !== targetParent || bannerHost.width <= 0 || bannerHost.height <= 0
         ensureBannerHostMounted(targetParent, minBannerIdx)
         bindBannerComposeContentIfNeeded()
 
-        cardViews.forEach { card ->
+        resolvedCards.forEach { resolved ->
+            val card = resolved.view
             observeBannerView(card)
             styledBannerCards[card] = true
             clearBannerCardSurface(card, density)
+            if (!resolved.fullWidth && adjustFloatingRightPillLayout(card, targetParent, edgeInsetPx, density)) {
+                pillLayoutMutated = true
+            }
         }
 
         // Wait one layout pass whenever banner margins or bannerHost were just mutated so we never
-        // sample a pre-shift top coordinate that sits over the top bar pills.
-        if (anyBannerMarginMutated || justMounted) {
+        // sample a pre-shift coordinate that sits over the top bar pills or screen edge.
+        if (anyBannerMarginMutated || pillLayoutMutated || justMounted) {
             fastPathValid = false
             scheduleLayoutSync()
         }
@@ -1194,17 +1373,19 @@ internal class FloatingChatTopBarController(
         val hostTop = tmpBannerHostLoc[1]
 
         // Match exact horizontal margins of the floating top bar capsules above.
-        val edgeInsetPx = (config.sideMargin * density).roundToInt().coerceAtLeast((2f * density).roundToInt())
         val alignedLeft = (actionBarLeftInWindow - hostLeft) + edgeInsetPx
         val alignedRight = (actionBarLeftInWindow - hostLeft) + actionBarWidth - edgeInsetPx
         val configuredCornerPx = config.cornerRadius * density
-        val nextCapsules = ArrayList<TopBarGlassCapsule>(cardViews.size)
+        val nextCapsules = ArrayList<TopBarGlassCapsule>(resolvedCards.size)
         var cardTopsSig = 17
         var anyWaitingForShift = false
 
-        cardViews.forEach { card ->
+        resolvedCards.forEach { resolved ->
+            val card = resolved.view
             card.getLocationInWindow(tmpLoc)
+            val cardLeftInWindow = tmpLoc[0]
             val cardTopInWindow = tmpLoc[1]
+            val cardWidth = card.width
             val cardHeight = card.height
             // Guard: if the card has not been laid out below the floating top bar yet, wait for
             // the layout pass rather than rendering a misaligned pill behind the top bar buttons.
@@ -1214,17 +1395,17 @@ internal class FloatingChatTopBarController(
             }
             val localTop = cardTopInWindow - hostTop
             val localBottom = localTop + cardHeight
-            val localLeft = if (alignedRight > alignedLeft + (40f * density).roundToInt()) {
-                alignedLeft
+            val localLeft: Int
+            val localRight: Int
+            if (resolved.fullWidth && alignedRight > alignedLeft + (40f * density).roundToInt()) {
+                localLeft = alignedLeft
+                localRight = alignedRight
             } else {
-                tmpLoc[0] - hostLeft
+                localLeft = cardLeftInWindow - hostLeft
+                localRight = localLeft + cardWidth
             }
-            val localRight = if (alignedRight > alignedLeft + (40f * density).roundToInt()) {
-                alignedRight
-            } else {
-                localLeft + card.width
-            }
-            if (localRight > localLeft && localBottom > localTop) {
+            val cardAlpha = card.alpha.coerceIn(0f, 1f)
+            if (localRight > localLeft && localBottom > localTop && cardAlpha > 0.01f) {
                 val cornerPx = (cardHeight / 2f).coerceAtMost(configuredCornerPx)
                 nextCapsules.add(
                     TopBarGlassCapsule(
@@ -1232,11 +1413,15 @@ internal class FloatingChatTopBarController(
                         top = localTop,
                         right = localRight,
                         bottom = localBottom,
-                        cornerRadiusPx = cornerPx
+                        cornerRadiusPx = cornerPx,
+                        alpha = cardAlpha
                     )
                 )
+                cardTopsSig = cardTopsSig * 31 + cardLeftInWindow
                 cardTopsSig = cardTopsSig * 31 + cardTopInWindow
+                cardTopsSig = cardTopsSig * 31 + cardWidth
                 cardTopsSig = cardTopsSig * 31 + cardHeight
+                cardTopsSig = cardTopsSig * 31 + (cardAlpha * 100f).roundToInt()
             }
         }
 
@@ -1252,7 +1437,8 @@ internal class FloatingChatTopBarController(
             }
             return
         }
-        activeBannerCardRefs = cardViews.map(::WeakReference)
+        activeBannerCardRefs = resolvedCards.map { WeakReference(it.view) }
+        lastBannerHostLeftInWindow = hostLeft
         lastBannerHostTopInWindow = hostTop
         lastBannerCardTopsSignature = cardTopsSig
         if (nextCapsules != bannerCapsulesState) {
@@ -1290,6 +1476,7 @@ internal class FloatingChatTopBarController(
 
     private fun hideBannerGlassOverlay() {
         activeBannerCardRefs = emptyList()
+        lastBannerHostLeftInWindow = Int.MIN_VALUE
         lastBannerHostTopInWindow = Int.MIN_VALUE
         lastBannerCardTopsSignature = 0
         if (bannerCapsulesState.isNotEmpty()) {
@@ -1301,39 +1488,93 @@ internal class FloatingChatTopBarController(
     }
 
     private fun collectVisualBannerCards(
-        bannerRoot: ViewGroup,
-        containerWidth: Int,
+        bannerRoot: View,
+        container: ViewGroup,
+        expectFullWidth: Boolean,
         density: Float,
-        out: MutableList<View>
+        out: MutableList<ResolvedBannerCard>
     ) {
-        val minW = (containerWidth * 0.50f).roundToInt().coerceAtLeast(1)
-        val minH = (26f * density).roundToInt()
+        val containerWidth = container.width
+        val minWideW = (containerWidth * 0.50f).roundToInt().coerceAtLeast(1)
+        val minH = (24f * density).roundToInt()
         val foundBefore = out.size
 
-        fun walk(v: View, depth: Int) {
+        if (!expectFullWidth) {
+            // Narrow top-right floating message pill (e.g. "^ 54条新消息", "有人@我").
+            val minPillW = (48f * density).roundToInt()
+            var bestPill: View? = null
+            fun walkPill(v: View, depth: Int) {
+                if (depth > 4 || bestPill != null) return
+                if (!isVisibleOnScreen(v) || v.width < minPillW || v.height < minH) return
+                if ((v.tag as? String)?.startsWith("Hchat_") == true) return
+                val hasVisibleSurface = styledBannerCards.containsKey(v) ||
+                    isCardView(v) ||
+                    hasOpaqueOrRoundedBackground(v)
+                if (hasVisibleSurface) {
+                    bestPill = v
+                    return
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) {
+                        walkPill(v.getChildAt(i), depth + 1)
+                        if (bestPill != null) return
+                    }
+                }
+            }
+            walkPill(bannerRoot, 0)
+            val resolved = bestPill ?: bannerRoot.takeIf {
+                isVisibleOnScreen(it) && it.width >= minPillW && it.height >= minH && hasAnyVisibleBannerText(it)
+            }
+            if (resolved != null) {
+                out.add(ResolvedBannerCard(resolved, fullWidth = false))
+            }
+            return
+        }
+
+        fun walkWide(v: View, depth: Int) {
             if (depth > 4) return
-            if (!isVisibleOnScreen(v) || v.width < minW || v.height < minH) return
+            if (!isVisibleOnScreen(v) || v.width < minWideW || v.height < minH) return
             if ((v.tag as? String)?.startsWith("Hchat_") == true) return
             val hasVisibleSurface = styledBannerCards.containsKey(v) ||
                 isCardView(v) ||
                 hasOpaqueOrRoundedBackground(v)
             if (hasVisibleSurface) {
-                out.add(v)
+                out.add(ResolvedBannerCard(v, fullWidth = true))
                 return
             }
             if (v is ViewGroup) {
                 for (i in 0 until v.childCount) {
-                    walk(v.getChildAt(i), depth + 1)
+                    walkWide(v.getChildAt(i), depth + 1)
                 }
             }
         }
 
-        walk(bannerRoot, 0)
+        walkWide(bannerRoot, 0)
+        if (out.size == foundBefore && bannerRoot is ViewGroup) {
+            // Some WeChat builds wrap the top-right unread jump pill inside a full-width
+            // transparent overlay wrapper. Detect that narrow right-aligned pill instead of
+            // stretching a full-width glass bar across empty space.
+            fun walkNestedRightPill(v: View, depth: Int) {
+                if (depth > 4 || out.size > foundBefore) return
+                if (!isVisibleOnScreen(v)) return
+                if ((v.tag as? String)?.startsWith("Hchat_") == true) return
+                if (v !== bannerRoot && isRightFloatingMessagePill(container, v, density)) {
+                    out.add(ResolvedBannerCard(v, fullWidth = false))
+                    return
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) {
+                        walkNestedRightPill(v.getChildAt(i), depth + 1)
+                    }
+                }
+            }
+            walkNestedRightPill(bannerRoot, 0)
+        }
         if (out.size == foundBefore && isVisibleOnScreen(bannerRoot) &&
-            bannerRoot.width >= minW && bannerRoot.height >= minH &&
+            bannerRoot.width >= minWideW && bannerRoot.height >= minH &&
             hasAnyVisibleBannerText(bannerRoot)
         ) {
-            out.add(bannerRoot)
+            out.add(ResolvedBannerCard(bannerRoot, fullWidth = true))
         }
     }
 
@@ -1342,6 +1583,22 @@ internal class FloatingChatTopBarController(
             clearCardViewBackgroundAndElevation(card)
         } else {
             makeBackgroundTransparent(card)
+        }
+        val origTint = card.backgroundTintList
+        if (origTint != null) {
+            if (!savedBannerBgTints.containsKey(card)) {
+                savedBannerBgTints[card] = origTint
+            }
+            card.backgroundTintList = null
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val fg = card.foreground
+            if (fg != null && !(fg is ColorDrawable && AndroidColor.alpha(fg.color) == 0)) {
+                if (!savedBannerForegrounds.containsKey(card)) {
+                    savedBannerForegrounds[card] = fg
+                }
+                card.foreground = null
+            }
         }
         if (!savedElevation.containsKey(card)) {
             savedElevation[card] = card.elevation
@@ -1441,6 +1698,25 @@ internal class FloatingChatTopBarController(
             KavaReflector.invokeMethod(view, "setCardElevation", origElev)
         }
         savedCardElevations.clear()
+        savedBannerBgTints.forEach { (view, origTint) ->
+            view.backgroundTintList = origTint
+        }
+        savedBannerBgTints.clear()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            savedBannerForegrounds.forEach { (view, origFg) ->
+                view.foreground = origFg
+            }
+        }
+        savedBannerForegrounds.clear()
+        savedBannerRightMargins.forEach { (view, origRight) ->
+            val lp = view.layoutParams as? ViewGroup.MarginLayoutParams ?: return@forEach
+            if (lp.rightMargin != origRight) {
+                lp.rightMargin = origRight
+                lp.marginEnd = origRight
+                view.layoutParams = lp
+            }
+        }
+        savedBannerRightMargins.clear()
         hiddenBannerDividers.forEach { (view, vis) ->
             view.visibility = vis
         }
@@ -1492,7 +1768,7 @@ internal class FloatingChatTopBarController(
         maxBannerHeightPx: Int,
         maxNaturalTopPx: Int
     ): Boolean {
-        if (child !is ViewGroup) return false
+        if (child !is ViewGroup && child !is TextView) return false
         if ((child.tag as? String)?.startsWith("Hchat_") == true) return false
         if (child.visibility != View.VISIBLE || child.height <= 0) return false
         val alreadyShifted = savedContentTopMargins.containsKey(child)
@@ -1509,7 +1785,8 @@ internal class FloatingChatTopBarController(
         val flp = lp as? FrameLayout.LayoutParams
         val vGravity = (flp?.gravity ?: Gravity.NO_GRAVITY) and Gravity.VERTICAL_GRAVITY_MASK
         if (vGravity == Gravity.BOTTOM || vGravity == Gravity.CENTER_VERTICAL) return false
-        if (child.childCount == 0 && child.background == null) return false
+        if (child is ViewGroup && child.childCount == 0 && child.background == null) return false
+        if (child is TextView && (child.text.isNullOrBlank() || child.background == null)) return false
         val savedTop = savedContentTopMargins[child] ?: lp.topMargin
         val currentShift = lp.topMargin - savedTop
         val visualNaturalTop = (child.top - currentShift) + child.translationY.roundToInt()
@@ -2496,7 +2773,7 @@ private fun FloatingChatTopBarGlassContent(
                     .offset { IntOffset(capsule.left, capsule.top) }
                     .width(widthDp)
                     .height(heightDp)
-                    .graphicsLayer()
+                    .graphicsLayer { alpha = capsule.alpha }
                     .chatLiquidGlassDropShadow(
                         shape = shape,
                         isDark = isDark,
