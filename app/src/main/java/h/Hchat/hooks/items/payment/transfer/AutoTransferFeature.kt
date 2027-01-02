@@ -1,9 +1,11 @@
 package h.Hchat.hooks.items.payment.transfer
 
+import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
-import android.text.TextUtils
+import android.os.SystemClock
 import h.Hchat.event.Events
+import h.Hchat.hooks.api.contact.WeChatAccountApi
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
 import h.Hchat.hooks.api.payment.TransferOperationParams
@@ -15,11 +17,23 @@ import java.util.concurrent.ConcurrentHashMap
 
 class AutoTransferFeature : BaseFeature() {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val handledTransfers = ConcurrentHashMap<String, Long>()
+    // 完成后仅保留时间戳，延迟任务凭对象身份确认自己仍持有这笔转账。
+    private class TransferMark(val pending: Boolean = false) {
+        val createdAt = SystemClock.elapsedRealtime()
+    }
+
+    private val handledTransfers = ConcurrentHashMap<String, TransferMark>()
+    private lateinit var settings: AutoTransferSettings
+    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if ((key == null || key == AutoTransferSettings.KEY_ENABLE) && !settings.isEnabled()) {
+            mainHandler.removeCallbacksAndMessages(null)
+            // 使在途查询回调失效，保留已提交及已结束的单号，避免重开后重复操作。
+            handledTransfers.entries.removeIf { it.value.pending }
+        }
+    }
+    @Volatile private var destroyed = false
     @Volatile private var observerInstalled = false
     @Volatile private var feedback: TransferSuccessFeedback? = null
-
-    private data class TransferAttempt(val success: Boolean, val failure: String = "")
 
     override fun featureId(): String = ID
 
@@ -31,14 +45,28 @@ class AutoTransferFeature : BaseFeature() {
 
     @Throws(Throwable::class)
     override fun onFeatureInstall(context: FeatureContext) {
+        settings = AutoTransferSettings(context.hostContext())
+        settings.getHostPreferences()?.registerOnSharedPreferenceChangeListener(preferenceListener)
         scheduleInstall(context)
         subscribe(Events.DexReady::class.java) {
             scheduleInstall(context)
         }
     }
 
+    override fun onFeatureDestroy(context: FeatureContext) {
+        destroyed = true
+        if (::settings.isInitialized) {
+            settings.getHostPreferences()?.unregisterOnSharedPreferenceChangeListener(preferenceListener)
+        }
+        DexInstallScheduler.cancel(ID)
+        mainHandler.removeCallbacksAndMessages(null)
+        handledTransfers.clear()
+        feedback = null
+    }
+
     private fun scheduleInstall(context: FeatureContext) {
         DexInstallScheduler.schedule(ID, name(), stage = DexInstallScheduler.Stage.WARMUP) {
+            if (destroyed) return@schedule true
             try {
                 TransferReceiveAccountStore.install(context, ::logError)
                 if (feedback == null) {
@@ -50,7 +78,7 @@ class AutoTransferFeature : BaseFeature() {
                     logError("消息观察不可用，自动收款未安装", null)
                     return@schedule false
                 } else {
-                    trackSubscription(observer.subscribe { message -> handleMessage(context, message) })
+                    trackSubscription(observer.subscribe(::handleMessage))
                     observerInstalled = true
                     return@schedule true
                 }
@@ -61,52 +89,31 @@ class AutoTransferFeature : BaseFeature() {
         }
     }
 
-    private fun handleMessage(context: FeatureContext, message: WeChatMessageObserveApi.ObservedMessage?) {
-        if (message == null) return
+    private fun handleMessage(message: WeChatMessageObserveApi.ObservedMessage?) {
+        if (destroyed || message == null || !message.isApp) return
         val rawContent = message.content.ifBlank { message.xml }
-        if (message.outgoing) {
-            return
-        }
-        val settings = AutoTransferSettings(context.hostContext())
-        if (!settings.isEnabled()) {
-            return
-        }
-
-        val info = TransferMessageParser.parse(rawContent, message.sender)
-        if (info == null) {
-            return
-        }
+        if (!rawContent.contains("<wcpayinfo")) return
+        if (!settings.isEnabled()) return
+        val info = TransferMessageParser.parse(rawContent, message.sender) ?: return
+        val owner = WeChatApis.account()?.selfWxId().orEmpty()
+        if (owner.isBlank()) return
+        val key = "$owner:${info.transactionId}:${info.transId}"
+        cleanupHandledTransfers()
         if (!info.pending) {
+            // 已收到领取或退回状态，取消同一单号正在等待的任务。
+            handledTransfers[key] = TransferMark()
             return
         }
-
-        val selfWxId = WeChatApis.contact().account()?.selfWxId().orEmpty()
-        if (info.receiverUsername.isNotBlank() && selfWxId.isNotBlank() && info.receiverUsername != selfWxId) {
-            return
-        }
-        if (selfWxId.isNotBlank() && info.payerUsername == selfWxId) {
-            return
-        }
-
-        val rule = TransferRuleResolver(settings).resolve(
-            message.talker,
-            info.payerUsername.ifBlank { message.sender }
-        )
-        if (!rule.enabled || !markTransferOnce(info)) return
-        val rejectReason = rejectReason(rule, info, message)
+        if (message.outgoing || info.payerUsername.isBlank() || info.payerUsername == owner) return
+        if (info.receiverUsername.isNotBlank() && info.receiverUsername != owner) return
+        val rule = TransferRuleResolver(settings).resolve(message.talker, info.payerUsername)
+        if (!rule.enabled) return
+        val reason = rejectReason(rule, info, message)
+        if (reason != null && !rule.refundRejected) return
+        val task = PendingTransfer(key, owner, message, info, rule.receiveAccount, reason)
+        if (handledTransfers.putIfAbsent(key, task.mark) != null) return
         val delay = rule.nextDelayMillis()
-        val action = Runnable {
-            if (rejectReason == null) {
-                receiveTransfer(settings, rule, message, info)
-            } else if (rule.refundRejected) {
-                refundTransfer(message, info, rejectReason)
-            }
-        }
-        if (delay > 0L) {
-            mainHandler.postDelayed(action, delay)
-        } else {
-            action.run()
-        }
+        if (delay > 0L) mainHandler.postDelayed(task, delay) else task.run()
     }
 
     private fun rejectReason(
@@ -148,137 +155,98 @@ class AutoTransferFeature : BaseFeature() {
         return null
     }
 
-    private fun receiveTransfer(
-        settings: AutoTransferSettings,
-        rule: TransferEffectiveRule,
-        message: WeChatMessageObserveApi.ObservedMessage,
-        info: TransferMessageInfo
-    ) {
-        val selectedKey = rule.receiveAccount
-        if (selectedKey == TransferReceiveAccountStore.DEFAULT_KEY) {
-            finishReceive(rule, message, info, null)
-            return
+    private inner class PendingTransfer(
+        val key: String,
+        private val owner: String,
+        private val message: WeChatMessageObserveApi.ObservedMessage,
+        private val info: TransferMessageInfo,
+        private val selected: String,
+        private val refundReason: String?
+    ) : Runnable {
+        val mark = TransferMark(pending = true)
+        private var waits = 0
+        private var queried = false
+        private var account: TransferReceiveAccount? = null
+
+        private fun currentRule(): TransferEffectiveRule? {
+            if (destroyed || handledTransfers[key] !== mark || !settings.isEnabled()) return null
+            val active = WeChatApis.account()?.getSelfProfileField(WeChatAccountApi.FIELD_WXID)
+            if (active != owner) return null
+            val latest = TransferRuleResolver(settings).resolve(message.talker, info.payerUsername)
+            // 旧版回复步骤在读取时生成临时 ID，不能据此判定收款规则发生变化。
+            if (!latest.enabled || latest.receiveAccount != selected) return null
+            if (refundReason != null && !latest.refundRejected) return null
+            return latest.takeIf { rejectReason(it, info, message) == refundReason }
         }
-        val cachedAccount = TransferReceiveAccountStore.find(settings.hostContext(), selectedKey)
-        if (cachedAccount != null) {
-            finishReceive(rule, message, info, cachedAccount)
-            return
-        }
-        val api = WeChatApis.payment().transfers()
-        if (api == null || !api.canQuery()) {
-            finishReceive(rule, message, info, null)
-            return
-        }
-        val started = api.query(
-            TransferQueryParams(
+
+        override fun run() {
+            if (destroyed || handledTransfers[key] !== mark || !settings.isEnabled()) return
+            val api = WeChatApis.payment().transfers()
+            if (api == null || !api.canOperate() || WeChatApis.network()?.isReady() != true) {
+                // 只等待提交入口。进入 receive/refund 后，即使返回失败也不能推断请求没有送出。
+                if (waits < MAX_QUEUE_WAITS) {
+                    waits++
+                    mainHandler.postDelayed(this, QUEUE_WAIT_MS)
+                } else {
+                    logError("自动转账处理失败，等待微信网络队列超时", null)
+                }
+                return
+            }
+            val rule = currentRule() ?: return
+            if (refundReason == null && !queried && selected != TransferReceiveAccountStore.DEFAULT_KEY) {
+                account = TransferReceiveAccountStore.find(settings.hostContext(), selected)
+                if (account == null && api.canQuery()) {
+                    queried = true
+                    val query = TransferQueryParams(
+                        transactionId = info.transactionId,
+                        transId = info.transId,
+                        invalidTime = info.invalidTime,
+                        groupUsername = groupUsername(),
+                        transferAttach = info.transferAttach
+                    )
+                    val started = api.query(query) { result ->
+                        if (currentRule() == null) return@query
+                        if (result != null && result.errorCode == 0) {
+                            val accounts = TransferReceiveAccountStore.captureResponse(settings.hostContext(), result.response)
+                            account = TransferReceiveAccountStore.find(accounts, selected)
+                        }
+                        run()
+                    }
+                    if (started) return
+                }
+            }
+
+            val params = TransferOperationParams(
                 transactionId = info.transactionId,
                 transId = info.transId,
+                totalFee = info.totalFee,
+                username = info.payerUsername,
                 invalidTime = info.invalidTime,
-                groupUsername = if (message.talker.endsWith("@chatroom")) message.talker else "",
+                groupUsername = groupUsername(),
+                recvAccountType = account?.accountType ?: 0,
+                bindSerial = account?.bindSerial.orEmpty(),
+                subRecvChannelId = account?.subChannelId ?: 0L,
                 transferAttach = info.transferAttach
             )
-        ) { result ->
-            val accounts = if (result != null && result.errorCode == 0) {
-                TransferReceiveAccountStore.captureResponse(settings.hostContext(), result.response)
+            if (!handledTransfers.replace(key, mark, TransferMark())) return
+            if (refundReason != null) {
+                if (!api.refund(params)) logError("自动退回失败: $refundReason ${api.lastFailureReason()}", null)
+            } else if (api.receive(params)) {
+                feedback?.onReceived(key, message, info, rule)
             } else {
-                emptyList()
+                logError("自动收款失败: ${api.lastFailureReason()}", null)
             }
-            val matched = TransferReceiveAccountStore.find(accounts, selectedKey)
-            finishReceive(rule, message, info, matched)
         }
-        if (!started) {
-            finishReceive(rule, message, info, null)
-        }
-    }
 
-    private fun finishReceive(
-        rule: TransferEffectiveRule,
-        message: WeChatMessageObserveApi.ObservedMessage,
-        info: TransferMessageInfo,
-        account: TransferReceiveAccount?
-    ) {
-        val attempt = operateTransfer(message, info, "confirm", account)
-        if (!attempt.success) {
-            logError(
-                if (attempt.failure.isBlank()) "自动收款失败" else "自动收款失败: ${attempt.failure}",
-                null
-            )
-        }
-        if (!attempt.success) return
-        feedback?.onReceived(transferKey(info), message, info, rule)
-    }
-
-    private fun refundTransfer(
-        message: WeChatMessageObserveApi.ObservedMessage,
-        info: TransferMessageInfo,
-        reason: String
-    ) {
-        val attempt = operateTransfer(message, info, "refuse", null)
-        if (!attempt.success) {
-            logError(
-                buildString {
-                    append("自动退回失败: ")
-                    append(reason)
-                    if (attempt.failure.isNotBlank()) append("; ").append(attempt.failure)
-                },
-                null
-            )
-        }
-    }
-
-    private fun operateTransfer(
-        message: WeChatMessageObserveApi.ObservedMessage,
-        info: TransferMessageInfo,
-        op: String,
-        account: TransferReceiveAccount?
-    ): TransferAttempt {
-        if (TextUtils.isEmpty(info.transactionId) || TextUtils.isEmpty(info.transId)) {
-            return TransferAttempt(false, "转账单号缺失")
-        }
-        val api = WeChatApis.payment().transfers()
-        if (api == null || !api.canOperate()) {
-            return TransferAttempt(
-                false,
-                "转账 API 未就绪: api=${api != null} canOperate=${api?.canOperate()}"
-            )
-        }
-        val params = TransferOperationParams(
-            transactionId = info.transactionId,
-            transId = info.transId,
-            totalFee = info.totalFee,
-            username = info.payerUsername,
-            invalidTime = info.invalidTime,
-            groupUsername = message.talker.takeIf {
-                message.group || it.endsWith("@chatroom")
-            }.orEmpty(),
-            recvAccountType = account?.accountType ?: 0,
-            bindSerial = account?.bindSerial.orEmpty(),
-            subRecvChannelId = account?.subChannelId ?: 0L,
-            transferAttach = info.transferAttach
-        )
-        val success = if (op == "refuse") api.refund(params) else api.receive(params)
-        return TransferAttempt(success, if (success) "" else api.lastFailureReason())
-    }
-
-    private fun markTransferOnce(info: TransferMessageInfo): Boolean {
-        val key = transferKey(info)
-        if (key == "::") return true
-        cleanupHandledTransfers()
-        return handledTransfers.putIfAbsent(key, System.currentTimeMillis()) == null
+        private fun groupUsername(): String = message.talker.takeIf {
+            message.group || it.endsWith("@chatroom")
+        }.orEmpty()
     }
 
     private fun cleanupHandledTransfers() {
         if (handledTransfers.size < 64) return
-        val deadline = System.currentTimeMillis() - HANDLED_TRANSFER_TTL_MS
-        handledTransfers.entries.removeIf { it.value < deadline }
-    }
-
-    private fun transferKey(info: TransferMessageInfo): String = buildString {
-        append(info.transactionId)
-        append(':')
-        append(info.transId)
-        append(':')
-        append(info.payerUsername)
+        val deadline = SystemClock.elapsedRealtime() - HANDLED_TRANSFER_TTL_MS
+        handledTransfers.entries.removeIf { it.value.createdAt < deadline }
     }
 
     private fun idInList(id: String?, value: String): Boolean {
@@ -289,6 +257,8 @@ class AutoTransferFeature : BaseFeature() {
 
     companion object {
         const val ID = "auto_transfer"
+        private const val MAX_QUEUE_WAITS = 3
+        private const val QUEUE_WAIT_MS = 1_000L
         private const val HANDLED_TRANSFER_TTL_MS = 60 * 60 * 1000L
     }
 }

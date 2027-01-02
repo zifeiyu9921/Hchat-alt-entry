@@ -321,7 +321,7 @@ internal class FloatingChatTopBarController(
         }
     }
 
-    fun updateConfig(config: FloatingChatTopBarConfig) {
+    fun updateConfig(config: FloatingChatTopBarConfig, talker: String = "") {
         checkMainThread()
         if (destroyed) return
         configState = config
@@ -361,7 +361,7 @@ internal class FloatingChatTopBarController(
         host.postOnAnimation(resumeRefreshRunnable)
     }
 
-    fun destroy() {
+    fun destroy(deferViewRemoval: Boolean = false) {
         checkMainThread()
         if (destroyed) return
         destroyed = true
@@ -373,8 +373,15 @@ internal class FloatingChatTopBarController(
         detachListeners()
         attached = false
         restore()
-        (host.parent as? ViewGroup)?.removeView(host)
-        (bannerHost.parent as? ViewGroup)?.removeView(bannerHost)
+        val removeViews = Runnable {
+            (host.parent as? ViewGroup)?.removeView(host)
+            (bannerHost.parent as? ViewGroup)?.removeView(bannerHost)
+        }
+        if (deferViewRemoval) {
+            host.post(removeViews)
+        } else {
+            removeViews.run()
+        }
         refsCache = null
         sourceViewState = null
         scrollTrackState = null

@@ -44,10 +44,9 @@ import java.util.LinkedHashMap
 internal object ParentRuntimeUnderTest {
     private const val TAG = "ConversationGroupTest"
     private const val KEY_ORIGINAL_PARENT_REFS = "original_parent_refs"
-    private const val PARENT_FAILURE_HISTORY_MAX = 4096
-    private const val PARENT_FAILURE_HISTORY_TTL_MS = 24 * 60 * 60 * 1000L
+    ${sourceBetween('    private const val PARENT_FAILURE_HISTORY_MAX', '    private val initialized')}
     private const val VIRTUAL_PREFIX = "wxid_hchat_group_"
-    private val parentRestoreFailures = LinkedHashMap<String, Long>(128, 0.75f, true)
+    ${sourceBetween('    private val parentRestoreFailures', '    private val main =')}
     private val lifecycleLock = Any()
     var activeGeneration = 1L
     private var effectiveConversationSnapshot: Any? = null
@@ -55,11 +54,11 @@ internal object ParentRuntimeUnderTest {
     private fun isVirtualTalker(value: String?) = value?.startsWith(VIRTUAL_PREFIX) == true
     private val automaticAvatarSources = mutableMapOf<String, String>()
     private fun value(row: Map<String, String>, key: String) = row[key].orEmpty()
-    private data class ConversationParents(val parents: Map<String, String>)
+    ${sourceBetween('    private data class ConversationParents(', '    private fun loadConversationParents(')}
     private fun loadConversationParents(database: h.Hchat.hooks.api.runtime.WeChatDatabaseApi,
         assigned: Set<String>) = ConversationParents(database.parents.filter { (talker, parent) ->
         !isVirtualTalker(talker) && (talker in assigned || ConversationGroupParentPolicy.isModuleParent(parent))
-    })
+    }, verifyFlags = emptyMap())
     private fun updateParentRefs(database: h.Hchat.hooks.api.runtime.WeChatDatabaseApi,
         talkers: List<String>, parent: String): Boolean = database.updateParents(talkers, parent)
 ` + sourceBetween('    private fun applyParentPlan(', '    private fun syncDatabase(') +

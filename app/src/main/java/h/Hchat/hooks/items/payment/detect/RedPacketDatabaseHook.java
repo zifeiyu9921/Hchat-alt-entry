@@ -1,16 +1,19 @@
 package h.Hchat.hooks.items.payment.detect;
 
+import h.Hchat.hooks.core.MethodHook;
 import android.content.ContentValues;
 import android.text.TextUtils;
 
+import h.Hchat.hooks.api.model.WeChatMessage;
+import h.Hchat.hooks.api.model.WeChatMessageTypes;
 import h.Hchat.hooks.core.HookRegistry;
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime;
 import h.Hchat.hooks.items.payment.core.RedPacketSettings;
-import h.Hchat.hooks.items.payment.fake.RedPacketFakePacketCompat;
 import h.Hchat.utils.KavaReflector;
+import h.Hchat.utils.XmlValueReader;
 
 import java.lang.reflect.Method;
 
-import de.robv.android.xposed.XC_MethodHook;
 
 /**
  * 数据库插入兜底监听。
@@ -74,14 +77,12 @@ public class RedPacketDatabaseHook {
                 if (!("insert".equals(name)
                         || "insertWithOnConflict".equals(name)
                         || "replace".equals(name)
-                        || "replaceOrThrow".equals(name)
-                        || "update".equals(name)
-                        || "updateWithOnConflict".equals(name))) {
+                        || "replaceOrThrow".equals(name))) {
                     continue;
                 }
                 if (!hasContentValuesArg(method)) continue;
 
-                HookRegistry.get().hook(method, new XC_MethodHook() {
+                HookRegistry.get().hook(method, new MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         ContentValues values = findContentValuesArg(param.args);
@@ -140,19 +141,22 @@ public class RedPacketDatabaseHook {
     private void handleDatabaseInsert(String table, ContentValues values) {
         if (!settings.isEnabled() || values == null || !isMessageTable(table)) return;
         try {
-            RedPacketFakePacketCompat.fixContentValues(values);
             String content = getContentValueString(values, "content");
             if (TextUtils.isEmpty(content)) content = getContentValueString(values, "msgContent");
-            if (TextUtils.isEmpty(content) || !content.contains("<wcpayinfo>")) return;
-            if (!RedPacketParser.containsRedBagMarker(content)) return;
+            if (TextUtils.isEmpty(content) || !content.contains("<nativeurl")) return;
+            int type = getContentValueInt(values, "type", 0);
+            if (type != 0 && !WeChatMessageTypes.INSTANCE.isApp(type)) return;
 
             String xml = stripMsgContentPrefix(content);
-            String nativeUrl = RedPacketParser.getXmlParamByTag(xml, "nativeurl");
-            if (TextUtils.isEmpty(nativeUrl)) nativeUrl = RedPacketParser.getXmlParamByTag(content, "nativeurl");
-            if (TextUtils.isEmpty(nativeUrl)) return;
+            String nativeUrl = XmlValueReader.getAppMsgValue(xml, "nativeurl");
+            if (nativeUrl.isEmpty() || !WeChatMessage.hasRedPacketMarker(xml, nativeUrl)) return;
 
             String talker = getContentValueString(values, "talker");
             if (TextUtils.isEmpty(talker)) talker = getContentValueString(values, "username");
+            Long msgSvrId = values.getAsLong("msgSvrId");
+            Long msgId = values.getAsLong("msgId");
+            if (MessageBlockRuntime.shouldSuppress(talker,
+                    msgSvrId != null ? msgSvrId : 0L, msgId != null ? msgId : 0L)) return;
 
             String sender = getContentValueString(values, "sendTalker");
             if (TextUtils.isEmpty(sender)) {
@@ -173,7 +177,7 @@ public class RedPacketDatabaseHook {
                 talker = sender;
             }
 
-            String exclusiveRecvUser = RedPacketParser.getXmlParamByTag(xml, "exclusive_recv_username");
+            String exclusiveRecvUser = XmlValueReader.getAppMsgValue(xml, "exclusive_recv_username");
             log("数据库兜底红包: talker=" + talker + " sender=" + sender);
             if (callback != null) {
                 callback.onDetected("数据库兜底", xml, sender, talker, nativeUrl, exclusiveRecvUser);

@@ -225,7 +225,7 @@ object SelectedMessagesRuntimeCoordinator {
                         .distinct()
                         .joinToString("、")
             }
-            if (!current.officialSender.isAvailable()) return "微信原生群发助手通道不可用"
+            if (!current.officialSender.ensureInstalled()) return "微信原生群发助手通道不可用"
             if (contents.any {
                     (it.type == ScheduledTaskSettings.TYPE_TEXT || it.type == ScheduledTaskSettings.TYPE_XML) &&
                         it.value.contains("%friendName%")
@@ -246,7 +246,7 @@ object SelectedMessagesRuntimeCoordinator {
         if (snapshots.isEmpty()) return "请选择发送内容"
         val current = state ?: return "群发助手尚未就绪"
         if (channel != CHANNEL_OFFICIAL) return null
-        if (!current.officialSender.isAvailable()) return "微信原生群发助手通道不可用"
+        if (!current.officialSender.ensureInstalled()) return "微信原生群发助手通道不可用"
         val unsupported = current.officialSender.unsupportedLabels(snapshots)
         if (unsupported.isNotEmpty()) {
             return "微信原生群发助手不支持: ${unsupported.joinToString("、")}"

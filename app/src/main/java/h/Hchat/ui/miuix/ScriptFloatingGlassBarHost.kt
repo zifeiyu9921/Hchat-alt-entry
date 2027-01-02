@@ -368,7 +368,7 @@ internal object ScriptFloatingGlassBarHost {
         override fun onViewAttachedToWindow(view: View) = Unit
 
         override fun onViewDetachedFromWindow(view: View) {
-            restoreOnMain()
+            mainHandler.post(::restoreOnMain)
         }
 
         private fun restoreOnMain() {

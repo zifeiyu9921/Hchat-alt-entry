@@ -89,6 +89,12 @@ public class NameSpace
     /** The this reference. */
     // See notes in getThis()
     private This thisReference;
+    private transient This anonymousSuper;
+
+    /** Native anonymous-class adapters supply their own superclass callbacks. */
+    public void setAnonymousSuper(This base) {
+        anonymousSuper = base;
+    }
     /** Name resolver objects. */
     private Map<String, Name> names = new HashMap<>();
     /** The node associated with the creation of this namespace. This is used
@@ -512,6 +518,7 @@ public class NameSpace
                 return Reflect.getClassInstanceThis(classInstance, zuper.getSimpleName());
         }
         if (this.parent != null) {
+            if (this.parent.anonymousSuper != null) return this.parent.anonymousSuper;
             if (this.parent.isClass)
                 return this.parent.getSuper(declaringInterpreter);
             return this.parent.getThis(declaringInterpreter);

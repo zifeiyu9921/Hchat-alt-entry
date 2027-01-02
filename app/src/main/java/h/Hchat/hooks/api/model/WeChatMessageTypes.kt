@@ -27,6 +27,27 @@ object WeChatMessageTypes {
 
     fun isImage(type: Int): Boolean = normalize(type) == IMAGE
 
+    // 微信聊天行按原始类型分派。只扩展聊天内容识别，保留协议类型和 AppMsg 子类型。
+    internal fun isChatText(type: Int): Boolean = when (type) {
+        11, 21, 31, 36 -> true
+        else -> isText(type)
+    }
+
+    internal fun isChatImage(type: Int): Boolean = when (type) {
+        13, 23, 33, 39 -> true
+        else -> isImage(type)
+    }
+
+    internal fun isVoip(type: Int): Boolean = when (type) {
+        50, 53, 1000052, 1000053 -> true
+        else -> false
+    }
+
+    // AddMsg 的 52/53 会被微信转为 1000052/1000053。聊天列表的 52 是日期行。
+    internal fun isAddMsgVoip(type: Int): Boolean = type == 52 || isVoip(type)
+
+    internal fun isChatVideo(type: Int): Boolean = type == 62 || isVideo(type)
+
     fun isVoice(type: Int): Boolean = normalize(type) == VOICE
 
     fun isVideo(type: Int): Boolean = normalize(type) == VIDEO

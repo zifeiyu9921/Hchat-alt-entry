@@ -25,6 +25,7 @@ public final class WeChatChatroomApi {
     public static final int ROLE_ADMIN = 1;
     public static final int ROLE_OWNER = 2;
     private static final int ROOM_FLAG_ADMIN = 0x800;
+    private static final int CHATROOM_BATCH_SIZE = 200;
 
     public interface Logger {
         void log(String message);
@@ -69,13 +70,7 @@ public final class WeChatChatroomApi {
                             + "FROM chatroom WHERE chatroomname=? LIMIT 1",
                     new String[]{chatroomId});
             if (rows.isEmpty()) return null;
-            Map<String, Object> row = rows.get(0);
-            return new WeChatChatroom(
-                    str(row, "chatroomname"),
-                    getChatroomName(chatroomId),
-                    str(row, "roomowner"),
-                    splitMembers(str(row, "memberlist")),
-                    str(row, "displayname"));
+            return toChatroom(chatroomId, getChatroomName(chatroomId), rows.get(0));
         } catch (Throwable e) {
             log("读取群聊失败: " + chatroomId + " " + e.getMessage());
             return null;
@@ -85,16 +80,31 @@ public final class WeChatChatroomApi {
     public List<WeChatChatroom> getChatrooms() {
         List<WeChatChatroom> result = new ArrayList<>();
         if (contactApi == null) return result;
-        for (WeChatContact contact : contactApi.getGroups()) {
-            WeChatChatroom room = getChatroom(contact.wxId);
-            if (room != null) {
-                result.add(room);
-            } else {
-                result.add(new WeChatChatroom(
-                        contact.wxId, contact.displayName(), "", new ArrayList<>(), ""));
+        List<WeChatContact> groups = contactApi.getPickerGroups();
+        for (int start = 0; start < groups.size(); start += CHATROOM_BATCH_SIZE) {
+            List<WeChatContact> batch = groups.subList(start, Math.min(start + CHATROOM_BATCH_SIZE, groups.size()));
+            Map<String, Map<String, Object>> rooms = new LinkedHashMap<>();
+            if (databaseApi != null) {
+                String[] ids = new String[batch.size()];
+                for (int i = 0; i < batch.size(); i++) ids[i] = batch.get(i).wxId;
+                String placeholders = String.join(",", Collections.nCopies(ids.length, "?"));
+                for (Map<String, Object> row : databaseApi.query(
+                        "SELECT chatroomname, memberlist, displayname, roomowner "
+                                + "FROM chatroom WHERE chatroomname IN (" + placeholders + ")", ids)) {
+                    rooms.put(str(row, "chatroomname"), row);
+                }
+            }
+            // 按原联系人顺序返回，尚未同步成员资料的群仍保留名称和空成员列表。
+            for (WeChatContact group : batch) {
+                result.add(toChatroom(group.wxId, group.displayName(), rooms.get(group.wxId)));
             }
         }
         return result;
+    }
+
+    private WeChatChatroom toChatroom(String id, String name, Map<String, Object> row) {
+        return new WeChatChatroom(id, name, str(row, "roomowner"),
+                splitMembers(str(row, "memberlist")), str(row, "displayname"));
     }
 
     public String getChatroomName(String chatroomId) {
@@ -282,7 +292,10 @@ public final class WeChatChatroomApi {
     private void installNetworkHook() {
         if (networkHookInstalled || networkDispatcher == null || dexFinder == null) return;
         if (dexFinder.netQueueClass == null && dexFinder.netQueueCandidateClasses.isEmpty()) return;
-        networkDispatcher.hookNetworkQueue(dexFinder.netQueueClass, dexFinder.netQueueCandidateClasses);
+        networkDispatcher.hookNetworkQueue(
+                dexFinder.netQueueClass,
+                dexFinder.netQueueCandidateClasses,
+                dexFinder.mmKernelClass);
         networkHookInstalled = true;
     }
 

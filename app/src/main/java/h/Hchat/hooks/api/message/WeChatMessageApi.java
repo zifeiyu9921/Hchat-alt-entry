@@ -16,10 +16,12 @@ import h.Hchat.hooks.api.model.WeChatContact;
 import h.Hchat.hooks.api.model.WeChatMessage;
 import h.Hchat.hooks.api.model.WeChatQuoteMsg;
 import h.Hchat.hooks.api.net.WeChatNetworkDispatcher;
+import h.Hchat.hooks.core.DexInstallScheduler;
 import h.Hchat.utils.KavaReflector;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -194,7 +196,10 @@ public final class WeChatMessageApi {
     public void installNetworkHook() {
         if (networkHookInstalled || networkDispatcher == null || dexFinder == null) return;
         if (dexFinder.netQueueClass == null && dexFinder.netQueueCandidateClasses.isEmpty()) return;
-        networkDispatcher.hookNetworkQueue(dexFinder.netQueueClass, dexFinder.netQueueCandidateClasses);
+        networkDispatcher.hookNetworkQueue(
+                dexFinder.netQueueClass,
+                dexFinder.netQueueCandidateClasses,
+                dexFinder.mmKernelClass);
         networkHookInstalled = true;
     }
 
@@ -233,7 +238,7 @@ public final class WeChatMessageApi {
             return false;
         }
         if (isAppMsgXml(normalized)) {
-            return sendAppMsgXml(talker, normalized);
+            return sendAppMsgXml(talker, normalized, null);
         }
         return sendRaw(talker, normalized, MESSAGE_TYPE_APP_XML);
     }
@@ -282,20 +287,27 @@ public final class WeChatMessageApi {
             log("发送引用失败: messageStore未就绪");
             return false;
         }
-        WeChatMessage source = messageStoreApi.getMessageById(msgId);
+        WeChatMessage source = messageStoreApi.getMessageById(talker, msgId);
+        if (source == null) source = messageStoreApi.getMessageBySvrId(talker, msgId);
         if (source == null) {
-            source = messageStoreApi.getMessageBySvrId(msgId);
-        }
-        if (source == null) {
-            log("发送引用失败: 未找到源消息 msgId/msgSvrId=" + msgId);
+            log("发送引用失败: 未在目标会话找到源消息");
             return false;
         }
-        String xml = buildQuoteXml(talker, source, content);
-        if (TextUtils.isEmpty(xml)) {
-            log("发送引用失败: 构造引用XML失败 msgId=" + msgId);
+        return sendQuote(talker, source, content, Collections.emptyList());
+    }
+
+    /** AddMsg 可能先于写库到达。原消息已有服务端 ID 时可直接构造引用。 */
+    public boolean sendQuote(String talker, WeChatMessage source, String content, List<String> atWxIds) {
+        if (TextUtils.isEmpty(talker) || source == null || !talker.equals(source.talker)
+                || (source.msgId <= 0L && source.msgSvrId <= 0L)) {
+            log("发送引用失败: 源消息无效或会话不匹配");
             return false;
         }
-        return sendXml(talker, xml);
+        List<String> mentions = cleanAtList(atWxIds);
+        String msgSource = mentions.isEmpty() ? "" : "<msgsource><atuserlist>"
+                + escapeXml(join(mentions)) + "</atuserlist></msgsource>";
+        String xml = buildQuoteXml(talker, source, content, msgSource);
+        return sendAppMsgXml(talker, xml, msgSource);
     }
 
     public boolean revoke(long msgId) {
@@ -328,7 +340,7 @@ public final class WeChatMessageApi {
             WeChatApis.database().messageTableForTalker(message.talker);
         }
         Object nativeMessage = WeChatApis.database() != null
-                ? WeChatApis.database().nativeMessageById(localMsgId)
+                ? WeChatApis.database().nativeMessageById(message.talker, localMsgId)
                 : null;
         if (nativeMessage == null) {
             nativeMessage = findNativeMessage(message);
@@ -391,13 +403,13 @@ public final class WeChatMessageApi {
 
     private Object findNativeMessage(WeChatMessage message) {
         if (message == null || WeChatApis.database() == null) return null;
-        Object nativeMessage = WeChatApis.database().nativeMessageById(message.msgId);
+        Object nativeMessage = WeChatApis.database().nativeMessageById(message.talker, message.msgId);
         if (nativeMessage != null) return nativeMessage;
 
         if (message.msgSvrId > 0L && messageStoreApi != null) {
             WeChatMessage bySvrId = messageStoreApi.getMessageBySvrId(message.talker, message.msgSvrId);
             if (bySvrId != null && bySvrId.msgId > 0L && bySvrId.msgId != message.msgId) {
-                nativeMessage = WeChatApis.database().nativeMessageById(bySvrId.msgId);
+                nativeMessage = WeChatApis.database().nativeMessageById(bySvrId.talker, bySvrId.msgId);
                 if (nativeMessage != null) return nativeMessage;
             }
         }
@@ -702,6 +714,20 @@ public final class WeChatMessageApi {
         return dexFinder != null && dexFinder.sendXmlAppMsgMethod != null;
     }
 
+    // 仅补定位，调度器按安装代次合并请求。失败的发送不入队，避免重复投递。
+    public void prepareSendXml() {
+        if (dexFinder == null || canSendXml() || WeChatApis.messages() != this) return;
+        try {
+            DexInstallScheduler.scheduleTask("wechat_api:send_xml", "XML 发送接口定位",
+                    DexInstallScheduler.Stage.BRIDGE, -60, () -> {
+                        dexFinder.resolveSendXmlApi();
+                        return canSendXml();
+                    });
+        } catch (RejectedExecutionException error) {
+            log("XML发送接口定位调度失败: " + error.getMessage());
+        }
+    }
+
     public boolean sendAt(String talker, String wxId, String text) {
         if (TextUtils.isEmpty(wxId)) {
             log("发送@文本失败: wxId 为空");
@@ -719,14 +745,20 @@ public final class WeChatMessageApi {
     }
 
     public boolean sendTextWithAtList(String talker, String text, List<String> atWxIds) {
-        if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(text)) {
-            log("发送@文本失败: talker/text 为空");
-            return false;
-        }
+        List<String> mentions = cleanAtList(atWxIds);
+        if (mentions.isEmpty()) return sendText(talker, text);
+        return sendMentionedText(talker, text, mentions, true);
+    }
 
-        List<String> cleanAtList = cleanAtList(atWxIds);
-        if (cleanAtList.isEmpty()) {
-            return sendText(talker, text);
+    /** 复读保留原文和原有的 @ 分隔符，不重复套用发送模板。 */
+    public boolean repeatTextWithAtList(String talker, String text, List<String> atWxIds) {
+        return sendMentionedText(talker, text, cleanAtList(atWxIds), false);
+    }
+
+    private boolean sendMentionedText(String talker, String text, List<String> mentions, boolean applyFormat) {
+        if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(text) || mentions.isEmpty()) {
+            log("发送@文本失败: 会话、正文或艾特名单为空");
+            return false;
         }
         if (!canSendAt()) {
             log("发送@文本失败: Object构造器不可用");
@@ -735,19 +767,19 @@ public final class WeChatMessageApi {
 
         installNetworkHook();
         try {
-            String formattedText = OutgoingTextDecoratorRegistry.decorateText(talker, text);
+            String formattedText = applyFormat ? OutgoingTextDecoratorRegistry.decorateText(talker, text) : text;
             Object request = newTextRequest(
                     talker,
                     formattedText,
                     SEND_FLAG_MSGSOURCE,
-                    buildAtMsgSource(cleanAtList));
+                    buildAtMsgSource(mentions));
             boolean result = networkDispatcher.send(request);
             if (result) {
                 dispatchLocalSend(
                         talker,
                         formattedText,
                         MESSAGE_TYPE_TEXT,
-                        buildAtMsgSource(cleanAtList));
+                        buildAtMsgSource(mentions));
             }
             log("发送@文本" + (result ? "成功" : "失败") + ": " + talker);
             return result;
@@ -854,27 +886,33 @@ public final class WeChatMessageApi {
         }
     }
 
-    private boolean sendAppMsgXml(String talker, String xml) {
-        if (!canSendXml()) {
+    private boolean sendAppMsgXml(String talker, String xml, String quoteMsgSource) {
+        Method sendMethod = dexFinder != null ? dexFinder.sendXmlAppMsgMethod : null;
+        if (sendMethod == null) {
+            prepareSendXml();
             log("发送XML失败: AppMsgLogic API 未就绪");
             return false;
         }
 
         try {
-            Method sendMethod = dexFinder.sendXmlAppMsgMethod;
             Object appMessage = parseAppMessage(sendMethod.getParameterTypes()[0], xml);
             if (appMessage == null) {
                 log("发送XML失败: 微信解析AppMsg失败");
                 return false;
             }
+            sanitizeAppMessageForSend(appMessage);
 
-            String msgSource = extractMsgSource(xml);
+            if (quoteMsgSource != null && !prepareQuoteItem(appMessage, quoteMsgSource)) {
+                log("发送引用失败: 微信未解析有效的引用对象 " + sendMethod);
+                return false;
+            }
+            String msgSource = quoteMsgSource != null ? quoteMsgSource : extractMsgSource(xml);
             Object[] args = buildSendAppMsgArgs(sendMethod, appMessage, talker, xml, msgSource);
-            if (args.length == 12 && args[9] == null) {
+            if (args.length >= 12 && args[9] == null) {
                 log("发送XML失败: MsgIdTalker参数创建失败");
                 return false;
             }
-            Object result = KavaReflector.invoke(sendMethod, null, args);
+            Object result = KavaReflector.invokeOrThrow(sendMethod, null, args);
             boolean success = isSuccessfulPair(result);
             if (!success) {
                 log("发送XML失败: AppMsgLogic返回 " + pairToString(result));
@@ -882,9 +920,48 @@ public final class WeChatMessageApi {
                 dispatchLocalSend(talker, xml, MESSAGE_TYPE_APP_XML, msgSource);
             }
             return success;
-        } catch (Throwable e) {
-            log("发送XML异常: " + e.getMessage());
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            log("发送XML异常: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
             return false;
+        } catch (Throwable e) {
+            log("发送XML异常: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    // 8.0.49 至 81 的 AppMsgLogic 对 type 57 从 MsgQuoteItem.n 读取本次发送的 msgSource。
+    // refermsg.msgsource 属于原消息，不能把原消息的 @ 名单带到回复中。
+    private boolean prepareQuoteItem(Object appMessage, String msgSource) {
+        for (Field field : KavaReflector.declaredFields(appMessage.getClass())) {
+            if (KavaReflector.isStatic(field)
+                    || !field.getType().getName().equals("com.tencent.mm.plugin.msgquote.model.MsgQuoteItem")) continue;
+            Object item = KavaReflector.readField(field, appMessage);
+            if (item == null) return false;
+            return msgSource.isEmpty() || KavaReflector.writeField(item, "n", msgSource);
+        }
+        return false;
+    }
+
+    static void sanitizeAppMessageForSend(Object appMessage) {
+        if (appMessage == null) return;
+        Class<?> cur = appMessage.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field field : KavaReflector.declaredFields(cur)) {
+                if (KavaReflector.isStatic(field) || field.getType() != Pair.class) continue;
+                Object current = KavaReflector.readField(field, appMessage);
+                if (current == null) {
+                    KavaReflector.writeField(field, appMessage, new Pair<>("", ""));
+                } else if (current instanceof Pair) {
+                    Pair<?, ?> pair = (Pair<?, ?>) current;
+                    if (pair.first == null || pair.second == null) {
+                        Object first = pair.first != null ? pair.first : "";
+                        Object second = pair.second != null ? pair.second : "";
+                        KavaReflector.writeField(field, appMessage, new Pair<>(first, second));
+                    }
+                }
+            }
+            cur = cur.getSuperclass();
         }
     }
 
@@ -940,10 +1017,13 @@ public final class WeChatMessageApi {
 
         if (params.length == 10) {
             args[9] = 0L;
-        } else if (params.length == 12) {
+        } else if (params.length >= 12 && params.length <= 14) {
             args[9] = newMsgIdTalker(params[9], talker);
             args[10] = false;
             args[11] = "";
+            // 与微信的 12 参数转调入口一致，8.0.78 补 null，8.0.81 再补空串。
+            if (params.length >= 13) args[12] = null;
+            if (params.length == 14) args[13] = "";
         }
         return args;
     }
@@ -1073,7 +1153,7 @@ public final class WeChatMessageApi {
         return text;
     }
 
-    private String buildQuoteXml(String talker, WeChatMessage source, String titleContent) {
+    private String buildQuoteXml(String talker, WeChatMessage source, String titleContent, String msgSource) {
         String title = safeTitle(titleContent, source);
         String quoteTalker = safeQuoteTalker(talker, source);
         String quoteSender = safeQuoteSender(source);
@@ -1086,8 +1166,7 @@ public final class WeChatMessageApi {
         int quoteType = safeQuoteType(source);
         String escapedMsgSource = escapeXml(quoteMsgSource);
         String escapedQuoteContent = escapeXml(quoteContent);
-        return "<?xml version=\"1.0\"?>"
-                + "<msg>"
+        return "<msg>"
                 + "<appmsg appid=\"\" sdkver=\"0\">"
                 + "<title>" + escapeXml(title) + "</title>"
                 + "<type>57</type>"
@@ -1103,6 +1182,7 @@ public final class WeChatMessageApi {
                 + "<createtime>" + createTimeSeconds + "</createtime>"
                 + "</refermsg>"
                 + "</appmsg>"
+                + msgSource
                 + "<fromusername>" + escapeXml(currentSender) + "</fromusername>"
                 + "<scene>0</scene>"
                 + "<appinfo><version>1</version><appname></appname></appinfo>"
@@ -1335,6 +1415,12 @@ public final class WeChatMessageApi {
             });
         } catch (RejectedExecutionException ignored) {
             THUMB_PREFETCHING.remove(url);
+        }
+    }
+
+    public static void clearThumbCache() {
+        synchronized (THUMB_DATA_CACHE) {
+            THUMB_DATA_CACHE.clear();
         }
     }
 

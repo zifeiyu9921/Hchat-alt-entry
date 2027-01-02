@@ -352,8 +352,6 @@ object VoiceForwardMiuixDialog {
                 title = title,
                 onDismissRequest = close,
                 content = {
-                    var query by remember(contacts) { mutableStateOf("") }
-                    var filter by remember(contacts) { mutableStateOf(ContactFilter.ALL) }
                     var selectedLabel by remember(contacts) { mutableStateOf("") }
                     var selectedConversationGroupId by remember(contacts) { mutableStateOf("") }
                     var selectedIds by remember(contacts, initialSelectedIds, singleSelection) {
@@ -377,6 +375,9 @@ object VoiceForwardMiuixDialog {
                             if (conversationGroups.isNotEmpty()) add(ContactFilter.CHAT_GROUPS)
                         }
                     }
+                    val tabs = remember(contacts, filters) { SettingsTabsState(filters.map { it.label }) }
+                    val filter = filters[tabs.selectedIndex]
+                    var query by rememberTabSearch(tabs)
                     LaunchedEffect(filter, labelNames, conversationGroups) {
                         if (filter == ContactFilter.LABELS && selectedLabel.isBlank()) {
                             selectedLabel = labelNames.firstOrNull().orEmpty()
@@ -402,7 +403,7 @@ object VoiceForwardMiuixDialog {
                                 ?.contains(contact.id) == true
                         }
                         typeMatched && contact.matchesSearch(lower)
-                    }
+                    }.selectedFirst { it.id in initialSelectedIds }
                     val visibleIds = visible.map { it.id }.toSet()
                     val visibleAllSelected = visibleIds.isNotEmpty() && visibleIds.all { selectedIds.contains(it) }
                     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
@@ -416,16 +417,7 @@ object VoiceForwardMiuixDialog {
                             .fillMaxWidth()
                             .heightIn(max = dialogMaxHeight)
                     ) {
-                        ContactFilterRow(
-                            filters = filters,
-                            selected = filter,
-                            onSelected = {
-                                filter = it
-                                if (it == ContactFilter.LABELS && selectedLabel.isBlank()) {
-                                    selectedLabel = labelNames.firstOrNull().orEmpty()
-                                }
-                            }
-                        )
+                        SettingsTabRow(tabs)
                         if (filter == ContactFilter.LABELS) {
                             LabelFilterRow(
                                 labels = labelNames,
@@ -463,7 +455,7 @@ object VoiceForwardMiuixDialog {
                                     textAlign = TextAlign.Center
                                 )
                             } else {
-                                LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                                LazyColumn(modifier = Modifier.fillMaxWidth(), state = tabs.listState) {
                                     items(visible, key = { it.id }) { contact ->
                                         ContactRow(contact, selected = selectedIds.contains(contact.id)) {
                                             selectedIds = if (selectedIds.contains(contact.id)) {
@@ -958,12 +950,15 @@ object VoiceForwardMiuixDialog {
         }
     }
 
+    @JvmOverloads
     fun showDateTimeInput(
         activity: Activity,
         title: String,
         initialTimeMillis: Long,
         onConfirm: (Long) -> Unit,
-        onDismiss: () -> Unit
+        onDismiss: () -> Unit,
+        onRestore: (() -> Unit)? = null,
+        limitToIntSeconds: Boolean = true
     ): DialogHandle {
         return show(activity, onDismiss) { close ->
             WindowDialog(
@@ -983,13 +978,13 @@ object VoiceForwardMiuixDialog {
                     var hour by remember(initial) { mutableStateOf(initial.get(Calendar.HOUR_OF_DAY).toString()) }
                     var minute by remember(initial) { mutableStateOf(initial.get(Calendar.MINUTE).toString()) }
                     var second by remember(initial) { mutableStateOf(initial.get(Calendar.SECOND).toString()) }
-                    val pickedTime = resolveDateTimeMillis(year, month, day, hour, minute, second)
+                    val pickedTime = resolveDateTimeMillis(year, month, day, hour, minute, second, limitToIntSeconds)
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            DateTimeNumberField("年", year, 4, 2038, Modifier.weight(1f)) { year = it }
+                            DateTimeNumberField("年", year, 4, if (limitToIntSeconds) 2038 else 9999, Modifier.weight(1f)) { year = it }
                             DateTimeNumberField("月", month, 2, 12, Modifier.weight(1f)) { month = it }
                             DateTimeNumberField("日", day, 2, 31, Modifier.weight(1f)) { day = it }
                         }
@@ -1032,6 +1027,16 @@ object VoiceForwardMiuixDialog {
                                 onClick = close,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (onRestore != null) {
+                                DialogActionButton(
+                                    text = "恢复",
+                                    onClick = {
+                                        close()
+                                        postAfterDialogClose(activity, onRestore)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                             DialogActionButton(
                                 text = "确定",
                                 onClick = {
@@ -1100,9 +1105,10 @@ object VoiceForwardMiuixDialog {
         day: String,
         hour: String,
         minute: String,
-        second: String
+        second: String,
+        limitToIntSeconds: Boolean
     ): Long? {
-        val yearValue = year.toIntOrNull()?.takeIf { it in 1970..2038 } ?: return null
+        val yearValue = year.toIntOrNull()?.takeIf { it in 1970..9999 } ?: return null
         val monthValue = month.toIntOrNull()?.takeIf { it in 1..12 } ?: return null
         val dayValue = day.toIntOrNull()?.takeIf { it in 1..31 } ?: return null
         val hourValue = hour.toIntOrNull()?.takeIf { it in 0..23 } ?: return null
@@ -1114,7 +1120,10 @@ object VoiceForwardMiuixDialog {
                 clear()
                 set(yearValue, monthValue - 1, dayValue, hourValue, minuteValue, secondValue)
             }.timeInMillis
-        }.getOrNull()?.takeIf { it / 1000L in 1L..Int.MAX_VALUE.toLong() }
+        }.getOrNull()?.takeIf {
+            // 朋友圈时间使用 Int 秒，聊天时间标签在本机按 Long 毫秒保存。
+            if (limitToIntSeconds) it / 1000L in 1L..Int.MAX_VALUE.toLong() else it > 0L
+        }
     }
 
     fun showForwardMode(
@@ -1637,45 +1646,6 @@ object VoiceForwardMiuixDialog {
                 state = if (selected) ToggleableState.On else ToggleableState.Off,
                 onClick = null
             )
-        }
-    }
-
-    @Composable
-    private fun ContactFilterRow(
-        filters: List<ContactFilter>,
-        selected: ContactFilter,
-        onSelected: (ContactFilter) -> Unit
-    ) {
-        LazyRow(
-            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(filters, key = { it.name }) { item ->
-                val active = item == selected
-                Box(
-                    modifier = Modifier
-                        .widthIn(min = 54.dp)
-                        .height(36.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (active) {
-                                MiuixTheme.colorScheme.primary
-                            } else {
-                                MiuixTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                            }
-                        )
-                        .clickable { onSelected(item) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = item.label,
-                        color = if (active) Color.White else MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                        fontSize = 14.sp,
-                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                        modifier = Modifier.padding(horizontal = 10.dp)
-                    )
-                }
-            }
         }
     }
 

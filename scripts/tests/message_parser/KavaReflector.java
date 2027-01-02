@@ -3,7 +3,10 @@ package h.Hchat.utils;
 import java.lang.reflect.Field;
 
 public final class KavaReflector {
+    public static int fieldLookups;
+
     public static Field findFieldRecursive(Class<?> type, String name) {
+        fieldLookups++;
         for (Class<?> current = type; current != null; current = current.getSuperclass()) {
             try {
                 Field field = current.getDeclaredField(name);

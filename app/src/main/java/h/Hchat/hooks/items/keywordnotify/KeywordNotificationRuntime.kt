@@ -7,8 +7,6 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.Ringtone
 import android.media.RingtoneManager
@@ -27,21 +25,14 @@ import h.Hchat.hooks.api.message.WeChatMessageObserveApi
 import h.Hchat.hooks.api.model.WeChatMessage
 import h.Hchat.hooks.api.model.WeChatParsedMessage
 import h.Hchat.hooks.api.model.WeChatMessageTypes
-import h.Hchat.hooks.items.customfriendavatar.CustomFriendAvatarSettings
-import h.Hchat.hooks.items.customfriendavatar.CustomFriendAvatarStore
+import h.Hchat.hooks.items.notification.NotificationAvatarLoader
 import h.Hchat.hooks.items.notification.NotificationNameResolver
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
-import java.io.File
-import java.net.URL
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Calendar
-import java.util.Collections
 import java.util.Date
-import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.regex.Pattern
@@ -51,20 +42,11 @@ object KeywordNotificationRuntime {
     private const val CHANNEL_PREFIX = "Hchat_keyword_notification_"
     private const val CHANNEL_NAME = "Hchat 关键词通知"
     private const val EXTRA_KEYWORD_NOTIFY = "hchat_keyword_notification"
-    private const val AVATAR_CACHE_MAX_ENTRIES = 64
     private val notifySeq = AtomicInteger(0)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "Hchat-KeywordNotify").apply { isDaemon = true }
     }
-    private val avatarCache = Collections.synchronizedMap(
-        object : LinkedHashMap<String, Bitmap?>(AVATAR_CACHE_MAX_ENTRIES, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap?>?): Boolean {
-                return size > AVATAR_CACHE_MAX_ENTRIES
-            }
-        }
-    )
-    @Volatile private var avatarRoot: String? = null
     @Volatile private var lastManualSoundAt: Long = 0L
 
     fun handleMessage(context: Context, message: WeChatMessageObserveApi.ObservedMessage) {
@@ -118,7 +100,7 @@ object KeywordNotificationRuntime {
         )
     }
 
-    fun shouldAllowBlockedMessageIntoDatabase(context: Context, parsed: WeChatParsedMessage): Boolean {
+    fun shouldBypassMessageBlock(context: Context, parsed: WeChatParsedMessage): Boolean {
         val settings = KeywordNotificationSettings(context)
         if (!settings.isEnabled()) return false
         val talker = parsed.talker
@@ -149,22 +131,22 @@ object KeywordNotificationRuntime {
             false,
             message
         )
-        return matchesDatabaseTrigger(settings, observed, talker)
+        return matchesBlockException(settings, observed, talker)
     }
 
     private fun kindOf(message: WeChatMessage): String {
         return when {
             message.isQuote() -> WeChatMessageObserveApi.Kind.QUOTE
-            message.isImage() -> WeChatMessageObserveApi.Kind.IMAGE
+            WeChatMessageTypes.isChatImage(message.type) -> WeChatMessageObserveApi.Kind.IMAGE
             message.isVoice() -> WeChatMessageObserveApi.Kind.VOICE
-            message.isVideo() -> WeChatMessageObserveApi.Kind.VIDEO
+            WeChatMessageTypes.isChatVideo(message.type) -> WeChatMessageObserveApi.Kind.VIDEO
             message.isEmoji() -> WeChatMessageObserveApi.Kind.EMOJI
             message.isFile() -> WeChatMessageObserveApi.Kind.FILE
             message.isLink() -> WeChatMessageObserveApi.Kind.LINK
             message.isPat() -> WeChatMessageObserveApi.Kind.PAT
             message.isSystem() -> WeChatMessageObserveApi.Kind.SYSTEM
-            message.isVoip() -> WeChatMessageObserveApi.Kind.VOIP
-            message.type == WeChatMessageTypes.TEXT -> WeChatMessageObserveApi.Kind.TEXT
+            WeChatMessageTypes.isAddMsgVoip(message.type) -> WeChatMessageObserveApi.Kind.VOIP
+            WeChatMessageTypes.isChatText(message.type) -> WeChatMessageObserveApi.Kind.TEXT
             message.type == WeChatMessageTypes.APP -> WeChatMessageObserveApi.Kind.APP
             else -> WeChatMessageObserveApi.Kind.UNKNOWN
         }
@@ -212,7 +194,7 @@ object KeywordNotificationRuntime {
         }
     }
 
-    private fun matchesDatabaseTrigger(
+    private fun matchesBlockException(
         settings: KeywordNotificationSettings,
         message: WeChatMessageObserveApi.ObservedMessage,
         talker: String
@@ -303,7 +285,7 @@ object KeywordNotificationRuntime {
         if (message.isQuote) return true
         val raw = rawContent.trim()
         if (message.isText && isLikelyPlainText(raw)) return true
-        if (message.getType() == 1 && isLikelyPlainText(raw)) return true
+        if (WeChatMessageTypes.isChatText(message.getType()) && isLikelyPlainText(raw)) return true
         return appMsgType(raw) == "57"
     }
 
@@ -357,7 +339,9 @@ object KeywordNotificationRuntime {
             .formatKeyword(keyword, senderInfo, wxidDisplay, content, type)
 
         if (settings.getBoolean(KeywordNotificationSettings.KEY_NOTIFY, KeywordNotificationSettings.DEFAULT_NOTIFY)) {
-            mainHandler.post { sendNotification(context, settings, scene, talker, title, body, keyword, group) }
+            // 这里已在关键词工作线程，保留本地头像解码和通知构建在该线程执行。
+            runCatching { sendNotification(context, settings, scene, talker, title, body, keyword, group) }
+                .onFailure { HLog.e("$TAG 发送关键词通知失败", it) }
         }
         if (settings.getBoolean(KeywordNotificationSettings.KEY_TOAST, KeywordNotificationSettings.DEFAULT_TOAST)) {
             mainHandler.post {
@@ -402,7 +386,6 @@ object KeywordNotificationRuntime {
         val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(context, channelId) else Notification.Builder(context)
         val id = nextNotifyId(talker)
         val icon = context.applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.stat_notify_chat
-        val avatarId = talker
         builder.setSmallIcon(icon)
             .setContentTitle(highlight(title, keyword))
             .setContentText(highlight(body, keyword))
@@ -420,7 +403,7 @@ object KeywordNotificationRuntime {
                 putBoolean(EXTRA_KEYWORD_NOTIFY, true)
                 putString("talker", talker)
             })
-        loadAvatarBitmap(context, avatarId)?.let { builder.setLargeIcon(it) }
+        NotificationAvatarLoader.load(context, talker)?.let { builder.setLargeIcon(it) }
         if (Build.VERSION.SDK_INT < 26) {
             var defaults = 0
             if (sound && ringtone.isBlank()) defaults = defaults or Notification.DEFAULT_SOUND
@@ -472,85 +455,6 @@ object KeywordNotificationRuntime {
         runCatching {
             if (ringtone.isPlaying) ringtone.stop()
         }
-    }
-
-    private fun loadAvatarBitmap(context: Context, wxId: String): Bitmap? {
-        if (wxId.isBlank()) return null
-        if (CustomFriendAvatarSettings.notificationsEnabled(context)) {
-            CustomFriendAvatarStore.loadBitmap(context, wxId)?.let { return it }
-        }
-        if (avatarCache.containsKey(wxId)) return avatarCache[wxId]
-        val contacts = WeChatApis.contact().contacts()
-        val primary = contacts?.getAvatarUrl(wxId, true).orEmpty()
-        val backup = contacts?.getAvatarUrl(wxId, false).orEmpty()
-        val bitmap = avatarSources(context, wxId, primary, backup).firstNotNullOfOrNull { source ->
-            loadBitmap(source)
-        }
-        avatarCache[wxId] = bitmap
-        return bitmap
-    }
-
-    private fun avatarSources(context: Context, wxId: String, primary: String, backup: String): List<String> {
-        val result = LinkedHashSet<String>()
-        if (primary.isNotBlank()) result += primary
-        if (backup.isNotBlank()) result += backup
-        localAvatarPath(context, wxId, hd = false)?.let { result += it }
-        localAvatarPath(context, wxId, hd = true)?.let { result += it }
-        return result.toList()
-    }
-
-    private fun localAvatarPath(context: Context, wxId: String, hd: Boolean): String? {
-        val root = avatarRoot ?: resolveAvatarRoot().also { avatarRoot = it } ?: return null
-        val hash = md5Lower(wxId) ?: return null
-        return buildString {
-            append(root.trimEnd('/'))
-            append('/')
-            append(hash.substring(0, 2))
-            append('/')
-            append(hash.substring(2, 4))
-            append("/user_")
-            if (hd) append("hd_")
-            append(hash)
-            append(".png")
-        }.takeIf { File(it).exists() }
-    }
-
-    private fun resolveAvatarRoot(): String? {
-        val database = WeChatApis.database() ?: return null
-        val rows = runCatching { database.query("PRAGMA database_list", null) }.getOrDefault(emptyList())
-        for (row in rows) {
-            val filePath = row["file"]?.toString().orEmpty()
-            if (filePath.isBlank()) continue
-            val parent = File(filePath).parentFile ?: continue
-            val avatarDir = File(parent, "avatar")
-            if (avatarDir.isDirectory || parent.isDirectory) return avatarDir.absolutePath
-        }
-        return null
-    }
-
-    private fun loadBitmap(value: String): Bitmap? {
-        return runCatching {
-            if (value.startsWith("http://") || value.startsWith("https://")) {
-                val connection = URL(value).openConnection()
-                connection.connectTimeout = 3000
-                connection.readTimeout = 3000
-                connection.getInputStream().use { BitmapFactory.decodeStream(it) }
-            } else {
-                File(value).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
-            }
-        }.getOrNull()
-    }
-
-    private fun md5Lower(value: String): String? {
-        return runCatching {
-            val digest = MessageDigest.getInstance("MD5").digest(value.toByteArray(Charsets.UTF_8))
-            buildString(digest.size * 2) {
-                for (b in digest) {
-                    append(((b.toInt() ushr 4) and 0xF).toString(16))
-                    append((b.toInt() and 0xF).toString(16))
-                }
-            }
-        }.getOrNull()
     }
 
     private fun chatPendingIntent(context: Context, talker: String, id: Int): PendingIntent? {

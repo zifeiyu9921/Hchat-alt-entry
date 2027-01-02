@@ -55,8 +55,16 @@ assertSource(finder.indexOf('Constructor<?> six') < finder.indexOf('return findC
 assertSource(/SendTextRequestArguments\.create\(/.test(requestBuilder)
         && /SendTextRequestArguments\.isSupported\(/.test(availability),
     'message API retains the request argument adapter and signature guard');
-assertSource(/if \(!isSendTextLocatorCacheCurrent\(\)\)\s*\{\s*resolveSendTextMsg\(\);\s*saveCache\(\);/s.test(resolveAll),
-    'stale snapshots use one targeted text re-resolution');
+for (const branch of ['if (resolvedAll)', 'if (loadCache())']) {
+    const body = required(resolveAll, branch);
+    const refresh = required(body, 'if (!isSendTextLocatorCacheCurrent())');
+    assertSource(/resolveSendTextMsg\(\);\s*refreshed = true;/.test(refresh)
+            && body.match(/resolveSendTextMsg\(\);/g)?.length === 1,
+        branch + ' refreshes the stale text locator once');
+    const afterRefresh = body.slice(body.indexOf(refresh) + refresh.length);
+    assertSource(/if \(refreshed\)\s*\{?\s*saveCache\(\);/.test(afterRefresh),
+        branch + ' persists the refreshed snapshot');
+}
 if (cacheSave) {
     assertSource(/saveSendTextLocatorCache\(editor\)/.test(saveCache),
         'snapshot persistence invokes the production text-cache state writer');

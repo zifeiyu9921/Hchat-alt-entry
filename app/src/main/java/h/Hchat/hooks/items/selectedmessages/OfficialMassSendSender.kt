@@ -1,9 +1,9 @@
 package h.Hchat.hooks.items.selectedmessages
 
+import android.database.Cursor
 import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.media.WeChatEmojiApi
@@ -23,6 +23,8 @@ import java.lang.reflect.Constructor
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
+import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
 import java.util.UUID
 
@@ -33,28 +35,87 @@ class OfficialMassSendSender(
     private val main = Handler(Looper.getMainLooper())
     private val methodPrefs = DexMethodCache.prefs(context.hostContext(), PREFS_NAME)
     private val batches = ArrayDeque<SendBatch>()
+    private val sceneEndActiveScene = ThreadLocal<Any?>()
+    private val sceneEndDispatchedNext = ThreadLocal<Boolean>()
+    private val sceneEndDoSceneFailed = ThreadLocal<Boolean>()
     @Volatile private var runtime: MassSendRuntime? = null
+    @Volatile private var activeScene: Any? = null
     private var activeBatch: SendBatch? = null
-    private var activeScene: Any? = null
     private var activeInfo: Any? = null
+    private var activeSubmitMode: String = ""
     private var timeoutRunnable: Runnable? = null
     @Volatile private var callbackHookInstalled = false
 
+    @Synchronized
     fun install(): Boolean {
         val resolved = locateRuntime() ?: return false
         runtime = resolved
         if (callbackHookInstalled) return true
         return runCatching {
-            HookRegistry.get().hook(resolved.sceneEndMethod, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    handleSceneEnd(param.thisObject, param.args)
+            HookRegistry.get().intercept(resolved.sceneEndMethod, HOOK_ID_SCENE_END) { chain ->
+                val scene = chain.getThisObject()
+                val tracking = scene != null && scene === activeScene
+                if (tracking) {
+                    sceneEndActiveScene.set(scene)
+                    sceneEndDispatchedNext.set(false)
+                    sceneEndDoSceneFailed.set(false)
                 }
-            })
+                try {
+                    chain.proceed()
+                } finally {
+                    if (tracking) {
+                        val dispatched = sceneEndDispatchedNext.get() == true
+                        val doSceneFailed = sceneEndDoSceneFailed.get() == true
+                        sceneEndActiveScene.remove()
+                        sceneEndDispatchedNext.remove()
+                        sceneEndDoSceneFailed.remove()
+                        handleSceneEnd(scene, chain.getArgs().toTypedArray(), dispatched, doSceneFailed)
+                    }
+                }
+            }
+            resolved.doSceneMethod?.let { doSceneMethod ->
+                HookRegistry.get().intercept(doSceneMethod, HOOK_ID_DO_SCENE) { chain ->
+                    val scene = chain.getThisObject()
+                    val tracking = scene != null && scene === activeScene
+                    val insideSceneEnd = tracking && sceneEndActiveScene.get() === scene
+                    if (insideSceneEnd) {
+                        sceneEndDispatchedNext.set(true)
+                    }
+                    try {
+                        val result = chain.proceed()
+                        if (tracking) {
+                            val ret = (result as? Number)?.toInt() ?: 0
+                            if (ret < 0) {
+                                if (insideSceneEnd) {
+                                    sceneEndDoSceneFailed.set(true)
+                                } else {
+                                    handleDoSceneFailed(scene, ret, null)
+                                }
+                            }
+                        }
+                        result
+                    } catch (error: Throwable) {
+                        if (tracking) {
+                            if (insideSceneEnd) {
+                                sceneEndDoSceneFailed.set(true)
+                            } else {
+                                handleDoSceneFailed(scene, -1, error)
+                            }
+                        }
+                        throw error
+                    }
+                }
+            }
             callbackHookInstalled = true
             true
         }.onFailure {
             logger("微信原生群发助手完成回调Hook失败: ${resolved.sceneEndMethod.toGenericString()}", it)
         }.getOrDefault(false)
+    }
+
+    fun ensureInstalled(): Boolean {
+        if (isAvailable()) return true
+        return install()
     }
 
     fun enqueue(
@@ -64,7 +125,8 @@ class OfficialMassSendSender(
         itemIntervalSeconds: Int = 0,
         onComplete: ((success: Int, total: Int, canceled: Boolean) -> Unit)? = null
     ): SelectedMessageSendHandle? {
-        val resolved = runtime ?: locateRuntime()?.also { runtime = it } ?: return null
+        if (!ensureInstalled()) return null
+        val resolved = runtime ?: return null
         val targets = targetIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
         if (snapshots.isEmpty() || targets.isEmpty()) return null
         if (snapshots.any { !isSupported(it, resolved) }) return null
@@ -72,8 +134,14 @@ class OfficialMassSendSender(
             val type = snapshot.type and 0xffff
             val emoji = if (type == 47) prepareEmojiPayload(snapshot) else null
             val voice = if (type == 34) prepareVoicePayload(snapshot) else null
-            if (type == 47 && emoji == null) return null
-            if (type == 34 && voice == null) return null
+            if (type == 47 && emoji == null) {
+                logger("微信原生群发助手准备表情载荷失败: source=${emojiSource(snapshot)}", null)
+                return null
+            }
+            if (type == 34 && voice == null) {
+                logger("微信原生群发助手准备语音载荷失败: path=${snapshot.voicePath}", null)
+                return null
+            }
             PreparedSnapshot(snapshot, emoji, voice)
         }
         val jobs = targets.chunked(contactLimit(resolved)).flatMapIndexed { targetBatchIndex, contactBatch ->
@@ -133,7 +201,10 @@ class OfficialMassSendSender(
     }
 
     fun unsupportedCustomLabels(items: List<ScheduledTaskContentItem>): List<String> {
-        val resolved = runtime ?: return items.map { MassSendContentPolicy.customTypeLabel(it.type) }.distinct()
+        val resolved = runtime ?: if (ensureInstalled()) runtime else null
+        if (resolved == null) {
+            return items.map { MassSendContentPolicy.customTypeLabel(it.type) }.distinct()
+        }
         return items.mapNotNull { item ->
             val snapshot = customSnapshot(item, 0)
             if (snapshot == null || !isSupported(snapshot, resolved)) {
@@ -148,7 +219,10 @@ class OfficialMassSendSender(
     }
 
     fun unsupportedLabels(snapshots: List<SelectedMessageSnapshot>): List<String> {
-        val resolved = runtime ?: return snapshots.map { it.label() }.distinct()
+        val resolved = runtime ?: if (ensureInstalled()) runtime else null
+        if (resolved == null) {
+            return snapshots.map { it.label() }.distinct()
+        }
         return snapshots.filterNot { isSupported(it, resolved) }.map { it.label() }.distinct()
     }
 
@@ -234,7 +308,7 @@ class OfficialMassSendSender(
         }
         val job = batch.jobs[batch.index]
         val contacts = job.targets.joinToString(";")
-        val info = createInfo(
+        val created = createInfo(
             resolved,
             job.snapshot,
             contacts,
@@ -242,22 +316,29 @@ class OfficialMassSendSender(
             job.emojiPayload,
             job.voicePayload
         )
-        if (info == null) {
+        if (created == null) {
+            logger("微信原生群发助手构造消息体失败: type=${job.snapshot.type}, targets=${job.targets.size}", null)
             completeCurrent(batch, false)
             return
         }
-        val sceneMode = if ((job.snapshot.type and 0xffff) == 3) IMAGE_ORIGINAL_MODE else 0
-        val scene = KavaReflector.newInstance(resolved.sceneConstructor, info, false, sceneMode)
+        val scene = KavaReflector.newInstance(
+            resolved.sceneConstructor,
+            created.info,
+            false,
+            created.sceneMode
+        )
         if (scene == null) {
+            logger("微信原生群发助手构造网络场景失败: type=${job.snapshot.type}", null)
             completeCurrent(batch, false)
             return
         }
         activeScene = scene
-        activeInfo = info
+        activeInfo = created.info
         val sent = runCatching { submitScene(resolved, scene) }
             .onFailure { logger("微信原生群发助手派发失败", it) }
             .getOrDefault(false)
         if (!sent) {
+            logger("微信原生群发助手入队返回失败: type=${job.snapshot.type}, targets=${job.targets.size}", null)
             activeScene = null
             activeInfo = null
             completeCurrent(batch, false)
@@ -265,7 +346,12 @@ class OfficialMassSendSender(
         }
         timeoutRunnable = Runnable {
             if (activeScene === scene) {
-                logger("微信原生群发助手等待发送完成超时: type=${job.snapshot.type}", null)
+                val status = readIntField(resolved.infoFields.statusField, activeInfo)
+                val dataLen = readIntField(resolved.infoFields.dataLenField, activeInfo)
+                logger(
+                    "微信原生群发助手等待发送完成超时: type=${job.snapshot.type}, status=$status, dataLen=$dataLen",
+                    null
+                )
                 activeScene = null
                 activeInfo = null
                 completeCurrent(batch, false)
@@ -273,25 +359,128 @@ class OfficialMassSendSender(
         }.also { main.postDelayed(it, timeoutFor(job.snapshot)) }
     }
 
-    private fun handleSceneEnd(scene: Any?, args: Array<Any?>?) {
-        if (scene == null) return
-        val errType = (args?.getOrNull(1) as? Number)?.toInt() ?: -1
-        val errCode = (args?.getOrNull(2) as? Number)?.toInt() ?: -1
+    private fun handleDoSceneFailed(scene: Any, ret: Int, error: Throwable?) {
+        val currentRuntime = runtime
+        val infoSnapshot = activeInfo
+        val status = readIntField(currentRuntime?.infoFields?.statusField, infoSnapshot)
+        val dataLen = readIntField(currentRuntime?.infoFields?.dataLenField, infoSnapshot)
         main.post {
             if (scene !== activeScene) return@post
             val batch = activeBatch ?: return@post
+            val jobType = batch.jobs.getOrNull(batch.index)?.snapshot?.type ?: -1
+            logger(
+                "微信原生群发助手 doScene 失败: type=$jobType, ret=$ret, status=$status, dataLen=$dataLen",
+                error
+            )
+            completeCurrent(batch, false)
+        }
+    }
+
+    private fun handleSceneEnd(
+        scene: Any?,
+        args: Array<Any?>?,
+        dispatchedNext: Boolean,
+        doSceneFailed: Boolean
+    ) {
+        if (scene == null) return
+        val netId = (args?.getOrNull(0) as? Number)?.toInt() ?: -1
+        val errType = (args?.getOrNull(1) as? Number)?.toInt() ?: -1
+        val errCode = (args?.getOrNull(2) as? Number)?.toInt() ?: -1
+        val errMsg = args?.getOrNull(3)?.toString().orEmpty()
+        val reqResp = args?.getOrNull(4)
+        main.post {
+            if (scene !== activeScene) return@post
+            val batch = activeBatch ?: return@post
+            val job = batch.jobs.getOrNull(batch.index)
+            val jobType = job?.snapshot?.type ?: -1
             if (errType == 0 && errCode == 0) {
-                val status = activeInfo?.let { info ->
-                    KavaReflector.readField(runtime?.statusField, info) as? Number
-                }?.toInt()
-                if (status != MASS_SEND_STATUS_DONE) return@post
+                val status = readIntField(runtime?.infoFields?.statusField, activeInfo)
+                if (status != MASS_SEND_STATUS_DONE) {
+                    if (dispatchedNext && !doSceneFailed) return@post
+                    logger(
+                        "微信原生群发助手分片中断: type=$jobType, status=$status, " +
+                            "dispatchedNext=$dispatchedNext, doSceneFailed=$doSceneFailed",
+                        null
+                    )
+                    completeCurrent(batch, false)
+                    return@post
+                }
+            } else {
+                val detail = describeFailureContext(job, netId, reqResp)
+                logger(
+                    "微信原生群发助手发送失败: type=$jobType, errType=$errType, errCode=$errCode, errMsg=$errMsg, $detail",
+                    null
+                )
             }
-            timeoutRunnable?.let(main::removeCallbacks)
-            timeoutRunnable = null
-            activeScene = null
-            activeInfo = null
             completeCurrent(batch, errType == 0 && errCode == 0)
         }
+    }
+
+    private fun describeFailureContext(job: SendJob?, netId: Int, reqResp: Any?): String {
+        val parts = ArrayList<String>(12)
+        parts += "netId=$netId"
+        parts += "submit=${activeSubmitMode.ifBlank { "unknown" }}"
+        val status = readIntField(runtime?.infoFields?.statusField, activeInfo)
+        val dataLen = readIntField(runtime?.infoFields?.dataLenField, activeInfo)
+        parts += "status=$status"
+        parts += "dataLen=$dataLen"
+        if (job != null) {
+            val selfWxId = try {
+                WeChatApis.account()?.selfWxId().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            var chatrooms = 0
+            var openIm = 0
+            var fileHelper = 0
+            var selfCount = 0
+            for (target in job.targets) {
+                when {
+                    target == "filehelper" -> fileHelper++
+                    selfWxId.isNotEmpty() && target == selfWxId -> selfCount++
+                    target.endsWith("@chatroom") || target.endsWith("@im.chatroom") -> chatrooms++
+                    target.endsWith("@openim") -> openIm++
+                }
+            }
+            parts += "targets=${job.targets.size}(room=$chatrooms,openim=$openIm,fh=$fileHelper,self=$selfCount)"
+        }
+        if (reqResp != null) {
+            try {
+                val uri = KavaReflector.invokeMethod(reqResp, "getUri")?.toString().orEmpty()
+                val cgiType = (KavaReflector.invokeMethod(reqResp, "getType") as? Number)?.toInt()
+                parts += "cgi=$cgiType($uri)"
+                val reqObj = KavaReflector.invokeMethod(reqResp, "getReqObjImp")
+                if (reqObj != null) {
+                    val cmdId = (KavaReflector.invokeMethod(reqObj, "getCmdId") as? Number)?.toInt()
+                    val clientVer = (KavaReflector.invokeMethod(reqObj, "getClientVersion") as? Number)?.toInt()
+                    val uin = (KavaReflector.invokeMethod(reqObj, "getUin") as? Number)?.toInt() ?: 0
+                    val sessionKey = KavaReflector.invokeMethod(reqObj, "getSessionKey") as? ByteArray
+                    val protoState = try {
+                        val toProto = KavaReflector.findMethodRecursive(reqObj.javaClass, "toProtoBuf")
+                        if (toProto == null) {
+                            "noMethod"
+                        } else {
+                            val bytes = KavaReflector.invokeOrThrow(toProto, reqObj) as? ByteArray
+                            if (bytes == null) "null" else "ok(${bytes.size})"
+                        }
+                    } catch (error: Throwable) {
+                        val cause = error.cause ?: error
+                        "err(${cause.javaClass.simpleName}:${cause.message.orEmpty().take(60)})"
+                    }
+                    val verHex = clientVer?.let { "0x${Integer.toHexString(it)}" } ?: "null"
+                    parts += "req(cmd=$cmdId,ver=$verHex,uin=${uin != 0},sk=${sessionKey?.size ?: -1},proto=$protoState)"
+                }
+                val respObj = KavaReflector.invokeMethod(reqResp, "getRespObj")
+                if (respObj != null) {
+                    val respRet = (KavaReflector.invokeMethod(respObj, "getRetCode") as? Number)?.toInt()
+                    val respErr = KavaReflector.invokeMethod(respObj, "getErrMsg")?.toString().orEmpty()
+                    parts += "resp(ret=$respRet,err=$respErr)"
+                }
+            } catch (error: Throwable) {
+                parts += "rrErr=${error.javaClass.simpleName}"
+            }
+        }
+        return parts.joinToString(", ")
     }
 
     private fun completeCurrent(batch: SendBatch, success: Boolean) {
@@ -299,6 +488,7 @@ class OfficialMassSendSender(
         timeoutRunnable = null
         activeScene = null
         activeInfo = null
+        activeSubmitMode = ""
         val job = batch.jobs.getOrNull(batch.index)
         if (success && job != null) batch.success += job.targets.size
         batch.index++
@@ -324,6 +514,7 @@ class OfficialMassSendSender(
                 activeScene?.let { scene -> KavaReflector.invokeMethod(scene, "cancel") }
                 activeScene = null
                 activeInfo = null
+                activeSubmitMode = ""
                 activeBatch = null
                 active.onComplete?.invoke(active.success, active.total, true)
                 startNextBatch()
@@ -345,7 +536,7 @@ class OfficialMassSendSender(
         return when (snapshot.type and 0xffff) {
             1 -> snapshot.content.isNotBlank()
             3 -> File(snapshot.retransmit?.fileName.orEmpty()).isFile &&
-                runtime.imageBuilder != null && runtime.storage != null
+                runtime.imageBuilder != null && runtime.storageGetter != null
             34 -> File(snapshot.voicePath).isFile &&
                 WeChatApis.media()?.voices()?.canPrepareMassSend() == true
             43, 62 -> nativeVideoToken(snapshot).isNotBlank() && videoLocalPath(snapshot).isNotBlank()
@@ -362,12 +553,16 @@ class OfficialMassSendSender(
         count: Int,
         emojiPayload: WeChatEmojiApi.MassSendPayload?,
         voicePayload: WeChatVoiceApi.MassSendPayload?
-    ): Any? {
+    ): CreatedMassSendInfo? {
         val type = snapshot.type and 0xffff
         if (type == 3) {
-            val storage = runtime.storage ?: return null
+            val storage = resolveStorage(runtime)
+            if (storage == null) {
+                logger("微信原生群发助手获取图片存储服务失败", null)
+                return null
+            }
             val path = snapshot.retransmit?.fileName.orEmpty()
-            return KavaReflector.invoke(
+            val original = KavaReflector.invoke(
                 runtime.imageBuilder,
                 storage,
                 path,
@@ -375,6 +570,22 @@ class OfficialMassSendSender(
                 count,
                 IMAGE_ORIGINAL_MODE
             )
+            if (original != null) {
+                return CreatedMassSendInfo(original, IMAGE_ORIGINAL_MODE)
+            }
+            val compressed = KavaReflector.invoke(
+                runtime.imageBuilder,
+                storage,
+                path,
+                contacts,
+                count,
+                0
+            )
+            if (compressed != null) {
+                return CreatedMassSendInfo(compressed, 0)
+            }
+            logger("微信原生群发助手构建图片消息失败: path=$path", null)
+            return null
         }
         val info = KavaReflector.newInstance(runtime.infoConstructor) ?: return null
         val emojiBytes = if (type == 47) {
@@ -390,21 +601,35 @@ class OfficialMassSendSender(
             47 -> emojiPayload?.md5.orEmpty()
             else -> snapshot.retransmit?.content.orEmpty().ifBlank { snapshot.content }
         }
-        write(info, "h", content)
-        write(info, runtime.contactField, contacts)
-        write(info, "n", count)
-        write(info, "o", if (type == 62) 43 else type)
-        write(info, "p", when (type) {
-            34 -> voicePayload?.durationMillis ?: 0
-            43, 62 -> videoDurationSeconds(snapshot)
-            else -> 0
-        })
-        if (type == 43 || type == 62) write(info, "u", MASS_SEND_VIDEO_RESERVED)
-        if (emojiBytes != null) {
-            write(info, "r", emojiBytes.size)
-            write(info, "y", emojiBytes)
+        val fields = runtime.infoFields
+        KavaReflector.writeField(fields.contentField, info, content)
+        KavaReflector.writeField(fields.contactField, info, contacts)
+        KavaReflector.writeField(fields.countField, info, count)
+        KavaReflector.writeField(fields.msgTypeField, info, if (type == 62) 43 else type)
+        KavaReflector.writeField(
+            fields.durationField,
+            info,
+            when (type) {
+                34 -> voicePayload?.durationMillis ?: 0
+                43, 62 -> videoDurationSeconds(snapshot)
+                else -> 0
+            }
+        )
+        if (type == 43 || type == 62) {
+            KavaReflector.writeField(fields.videoReservedField, info, MASS_SEND_VIDEO_RESERVED)
         }
-        return info
+        if (emojiBytes != null) {
+            KavaReflector.writeField(fields.dataLenField, info, emojiBytes.size)
+            KavaReflector.writeField(fields.emojiBytesField, info, emojiBytes)
+        }
+        return CreatedMassSendInfo(info, 0)
+    }
+
+    private fun resolveStorage(runtime: MassSendRuntime): Any? {
+        val getter = runtime.storageGetter ?: return null
+        return runCatching { KavaReflector.invokeOrThrow(getter, null) }
+            .onFailure { logger("调用微信原生群发存储入口失败: ${getter.toGenericString()}", it) }
+            .getOrNull()
     }
 
     private fun prepareEmojiPayload(snapshot: SelectedMessageSnapshot): WeChatEmojiApi.MassSendPayload? {
@@ -467,7 +692,10 @@ class OfficialMassSendSender(
         } catch (_: Throwable) {
             0
         } finally {
-            runCatching { retriever.release() }
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -488,6 +716,7 @@ class OfficialMassSendSender(
                 KavaReflector.invokeOrThrow(native.submitMethod, dispatcher, scene)
             }
             if (result.isSuccess) {
+                activeSubmitMode = "native"
                 return when (val value = result.getOrNull()) {
                     is Boolean -> value
                     is Number -> value.toInt() >= 0
@@ -496,6 +725,7 @@ class OfficialMassSendSender(
             }
             logger("微信原生群发助手精确派发失败，已回退通用网络入口", result.exceptionOrNull())
         }
+        activeSubmitMode = "fallback"
         return WeChatApis.network()?.sendRequest(scene) == true
     }
 
@@ -510,18 +740,26 @@ class OfficialMassSendSender(
     private fun locateRuntime(): MassSendRuntime? {
         val cacheKey = DexMethodCache.runtimeKey(context.hostContext(), context.hostClassLoader())
         val cached = DexMethodCache.load(methodPrefs, cacheKey, context.hostClassLoader(), CACHE_ANCHOR)
-        val baseRuntime = cached?.let(::runtimeFromAnchor) ?: run {
-            val anchors = runCatching {
+        val baseRuntime = cached?.let { runtimeFromAnchor(cacheKey, it, null) } ?: run {
+            val anchorDataList = runCatching {
                 context.dexKitBridge().findMethod(
                     FindMethod().apply {
                         matcher(MethodMatcher().apply {
                             usingStrings(listOf("MicroMsg.NetSceneMasSend"))
                         })
                     }
-                ).mapNotNull { runCatching { it.getMethodInstance(context.hostClassLoader()) }.getOrNull() }
+                ).mapNotNull { data ->
+                    val method = runCatching {
+                        data.getMethodInstance(context.hostClassLoader())
+                    }.getOrNull() ?: return@mapNotNull null
+                    method to data
+                }
             }.onFailure { logger("定位微信原生群发助手网络类失败", it) }.getOrDefault(emptyList())
-            val grouped = anchors.groupBy { it.declaringClass }.mapNotNull { (_, methods) ->
-                methods.firstNotNullOfOrNull(::runtimeFromAnchor)?.let { methods.first() to it }
+            val grouped = anchorDataList.groupBy { it.first.declaringClass }.mapNotNull { (_, pairs) ->
+                val sceneEndData = pairs.firstOrNull { isSceneEndMethod(it.first) }?.second
+                pairs.firstNotNullOfOrNull { (method, _) ->
+                    runtimeFromAnchor(cacheKey, method, sceneEndData)
+                }?.let { pairs.first().first to it }
             }
             val single = grouped.singleOrNull()
             if (single == null) {
@@ -605,7 +843,7 @@ class OfficialMassSendSender(
         val types = method.parameterTypes
         return !Modifier.isStatic(method.modifiers) &&
             (method.returnType == Boolean::class.javaPrimitiveType ||
-                method.returnType == java.lang.Boolean::class.java) &&
+                method.returnType == Boolean::class.javaObjectType) &&
             types.size == 1 && types[0].isAssignableFrom(sceneClass)
     }
 
@@ -677,19 +915,127 @@ class OfficialMassSendSender(
                 .singleOrNull { it.parameterTypes.isEmpty() } ?: return@mapNotNull null
             val bufferConstructor = KavaReflector.declaredConstructors(bufferFields[0].type)
                 .singleOrNull { it.parameterTypes.isEmpty() } ?: return@mapNotNull null
-            MassSendEmojiRuntime(
+            resolveEmojiRuntimeByWireTags(
+                payloadConstructor = payloadConstructor,
+                toByteArray = toByteArray,
+                bufferField = bufferFields[0],
+                bufferConstructor = bufferConstructor,
+                stringFields = stringFields,
+                intFields = intFields
+            ) ?: MassSendEmojiRuntime(
                 payloadConstructor = payloadConstructor,
                 toByteArrayMethod = toByteArray,
                 md5Field = stringFields[0],
-                startField = intFields[0],
-                sizeField = intFields[1],
+                startField = intFields[2],
+                sizeField = intFields[0],
                 bufferField = bufferFields[0],
                 bufferConstructor = bufferConstructor,
-                typeField = intFields[2],
+                typeField = intFields[1],
                 contentField = stringFields[1],
                 reservedField = intFields[3]
             )
         }.singleOrNull()
+    }
+
+    /**
+     * 通过序列化探针校验 protobuf wire tag（1=md5, 2=start, 3=size, 5=type, 7=content, 11=reserved），
+     * 避免依赖字节码赋值顺序导致字段错位。
+     */
+    private fun resolveEmojiRuntimeByWireTags(
+        payloadConstructor: Constructor<*>,
+        toByteArray: Method,
+        bufferField: Field,
+        bufferConstructor: Constructor<*>,
+        stringFields: List<Field>,
+        intFields: List<Field>
+    ): MassSendEmojiRuntime? {
+        return runCatching {
+            val probe = KavaReflector.newInstance(payloadConstructor) ?: return null
+            val emptyBuffer = KavaReflector.newInstance(bufferConstructor) ?: return null
+            val stringByMarker = HashMap<String, Field>(stringFields.size)
+            stringFields.forEachIndexed { index, field ->
+                val marker = "__hchat_emoji_s$index"
+                stringByMarker[marker] = field
+                KavaReflector.writeField(field, probe, marker)
+            }
+            val intByMarker = HashMap<Int, Field>(intFields.size)
+            intFields.forEachIndexed { index, field ->
+                val marker = 0x1000 + index
+                intByMarker[marker] = field
+                KavaReflector.writeField(field, probe, marker)
+            }
+            KavaReflector.writeField(bufferField, probe, emptyBuffer)
+            val encoded = KavaReflector.invoke(toByteArray, probe) as? ByteArray ?: return null
+            val parsed = parseProtobufFields(encoded)
+            val md5Field = parsed.strings[1]?.let(stringByMarker::get) ?: return null
+            val contentField = parsed.strings[7]?.let(stringByMarker::get) ?: return null
+            val startField = parsed.ints[2]?.let(intByMarker::get) ?: return null
+            val sizeField = parsed.ints[3]?.let(intByMarker::get) ?: return null
+            val typeField = parsed.ints[5]?.let(intByMarker::get) ?: return null
+            val reservedField = parsed.ints[11]?.let(intByMarker::get) ?: return null
+            if (md5Field == contentField ||
+                setOf(startField, sizeField, typeField, reservedField).size != 4
+            ) {
+                return null
+            }
+            MassSendEmojiRuntime(
+                payloadConstructor = payloadConstructor,
+                toByteArrayMethod = toByteArray,
+                md5Field = md5Field,
+                startField = startField,
+                sizeField = sizeField,
+                bufferField = bufferField,
+                bufferConstructor = bufferConstructor,
+                typeField = typeField,
+                contentField = contentField,
+                reservedField = reservedField
+            )
+        }.getOrNull()
+    }
+
+    private fun parseProtobufFields(bytes: ByteArray): ParsedProtobufFields {
+        val strings = HashMap<Int, String>()
+        val ints = HashMap<Int, Int>()
+        var offset = 0
+        fun readVarint(): Long? {
+            var shift = 0
+            var result = 0L
+            while (offset < bytes.size && shift < 64) {
+                val b = bytes[offset++].toInt() and 0xff
+                result = result or ((b and 0x7f).toLong() shl shift)
+                if ((b and 0x80) == 0) return result
+                shift += 7
+            }
+            return null
+        }
+        while (offset < bytes.size) {
+            val tag = readVarint() ?: break
+            val fieldNumber = (tag ushr 3).toInt()
+            val wireType = (tag and 0x7L).toInt()
+            when (wireType) {
+                0 -> {
+                    val value = readVarint() ?: break
+                    ints[fieldNumber] = value.toInt()
+                }
+                1 -> {
+                    if (offset + 8 > bytes.size) break
+                    offset += 8
+                }
+                2 -> {
+                    val length = (readVarint() ?: break).toInt()
+                    if (length < 0 || offset + length > bytes.size) break
+                    val text = String(bytes, offset, length, StandardCharsets.UTF_8)
+                    strings[fieldNumber] = text
+                    offset += length
+                }
+                5 -> {
+                    if (offset + 4 > bytes.size) break
+                    offset += 4
+                }
+                else -> break
+            }
+        }
+        return ParsedProtobufFields(strings, ints)
     }
 
     private fun emojiRuntimeFromSpec(value: String): MassSendEmojiRuntime? {
@@ -727,7 +1073,11 @@ class OfficialMassSendSender(
         )
     }
 
-    private fun runtimeFromAnchor(anchor: Method): MassSendRuntime? {
+    private fun runtimeFromAnchor(
+        cacheKey: String,
+        anchor: Method,
+        sceneEndData: MethodData?
+    ): MassSendRuntime? {
         val sceneClass = anchor.declaringClass
         val sceneConstructor = KavaReflector.declaredConstructors(sceneClass)
             .firstOrNull(::isSceneConstructor) ?: return null
@@ -736,60 +1086,283 @@ class OfficialMassSendSender(
             .firstOrNull { it.parameterTypes.isEmpty() } ?: return null
         val packageName = sceneClass.name.substringBeforeLast('.', "")
         if (packageName.isBlank()) return null
-        val storageClass = KavaReflector.loadClass("$packageName.z", context.hostClassLoader())
-        val coreClass = KavaReflector.loadClass("$packageName.k0", context.hostClassLoader())
-        val limitServiceClass = KavaReflector.loadClass("$packageName.a0", context.hostClassLoader())
-        val storage = if (storageClass != null && coreClass != null) {
-            KavaReflector.declaredMethods(coreClass)
-                .firstOrNull { method ->
-                    Modifier.isStatic(method.modifiers) &&
-                        method.parameterTypes.isEmpty() &&
-                        method.returnType == storageClass
-                }?.let { KavaReflector.invoke(it, null) }
-        } else null
-        val limitServiceGetter = if (limitServiceClass != null && coreClass != null) {
-            KavaReflector.declaredMethods(coreClass).singleOrNull { method ->
-                Modifier.isStatic(method.modifiers) &&
-                    method.parameterTypes.isEmpty() &&
-                    method.returnType == limitServiceClass
-            }
-        } else null
-        val limitMethod = limitServiceClass?.let { clazz ->
-            KavaReflector.declaredMethods(clazz).singleOrNull { method ->
-                !Modifier.isStatic(method.modifiers) &&
-                    method.parameterTypes.isEmpty() &&
-                    method.returnType == Int::class.javaPrimitiveType
-            }
+        val sceneEndMethod = KavaReflector.declaredMethods(sceneClass)
+            .singleOrNull(::isSceneEndMethod) ?: return null
+        val doSceneMethod = KavaReflector.declaredMethods(sceneClass)
+            .singleOrNull(::isDoSceneMethod)
+        val infoFields = resolveInfoFields(infoClass, infoConstructor) ?: return null
+        val storageGetter = locateStorageGetter(
+            cacheKey = cacheKey,
+            sceneEndMethod = sceneEndMethod,
+            sceneEndData = sceneEndData,
+            packageName = packageName,
+            infoClass = infoClass
+        )
+        val coreClass = storageGetter?.declaringClass
+        val storageClass = storageGetter?.returnType
+        val imageBuilder = storageClass?.let { findImageBuilder(it, infoClass) }
+        val limitServiceGetter = coreClass?.let {
+            findLimitServiceGetter(it, storageClass, packageName)
         }
-        val imageBuilder = storageClass?.let { clazz ->
-            KavaReflector.declaredMethods(clazz).singleOrNull { method ->
-                val types = method.parameterTypes
-                method.returnType == infoClass && types.size == 4 &&
-                    types[0] == String::class.java && types[1] == String::class.java &&
-                    types[2] == Int::class.javaPrimitiveType && types[3] == Int::class.javaPrimitiveType
-            }
-        }
-        val sceneEndMethod = KavaReflector.declaredMethods(sceneClass).singleOrNull { method ->
-            method.name == "onGYNetEnd" && method.returnType == Void.TYPE && method.parameterTypes.size == 6
-        } ?: return null
-        val statusField = KavaReflector.findFieldRecursive(infoClass, "e")
-            ?.takeIf { it.type == Int::class.javaPrimitiveType } ?: return null
-        val contactField = when {
-            KavaReflector.findFieldRecursive(infoClass, "j")?.type == String::class.java -> "j"
-            KavaReflector.findFieldRecursive(infoClass, "m")?.type == String::class.java -> "m"
-            else -> return null
-        }
+        val limitMethod = limitServiceGetter?.let { findLimitMethod(it.returnType) }
         return MassSendRuntime(
             sceneConstructor = sceneConstructor,
             infoConstructor = infoConstructor,
+            doSceneMethod = doSceneMethod,
             sceneEndMethod = sceneEndMethod,
-            statusField = statusField,
-            storage = storage,
+            infoFields = infoFields,
+            storageGetter = storageGetter,
             imageBuilder = imageBuilder,
-            contactField = contactField,
             limitServiceGetter = limitServiceGetter,
             limitMethod = limitMethod
         )
+    }
+
+    private fun locateStorageGetter(
+        cacheKey: String,
+        sceneEndMethod: Method,
+        sceneEndData: MethodData?,
+        packageName: String,
+        infoClass: Class<*>
+    ): Method? {
+        DexMethodCache.load(
+            methodPrefs,
+            cacheKey,
+            context.hostClassLoader(),
+            CACHE_STORAGE_GETTER
+        )?.takeIf { isStorageGetter(it, packageName, infoClass) }?.let { return it }
+
+        val fromProvidedData = sceneEndData?.let {
+            extractStorageGetterFromInvokes(it, packageName, infoClass)
+        }
+        val resolved = fromProvidedData
+            ?: locateStorageGetterFromSceneEnd(sceneEndMethod, packageName, infoClass)
+            ?: locateStorageGetterBySubCoreString(packageName, infoClass)
+            ?: locateStorageGetterLegacy(packageName, infoClass)
+        if (resolved != null) {
+            DexMethodCache.save(methodPrefs, cacheKey, CACHE_STORAGE_GETTER, resolved)
+        } else {
+            DexMethodCache.clear(methodPrefs, cacheKey, CACHE_STORAGE_GETTER)
+        }
+        return resolved
+    }
+
+    private fun locateStorageGetterFromSceneEnd(
+        sceneEndMethod: Method,
+        packageName: String,
+        infoClass: Class<*>
+    ): Method? {
+        return runCatching {
+            context.dexKitBridge().findMethod(
+                FindMethod().apply {
+                    matcher(MethodMatcher().apply {
+                        declaredClass(sceneEndMethod.declaringClass.name)
+                        name(sceneEndMethod.name)
+                        returnType("void")
+                    })
+                }
+            ).mapNotNull { methodData ->
+                extractStorageGetterFromInvokes(methodData, packageName, infoClass)
+            }.distinctBy { it.toGenericString() }.singleOrNull()
+        }.getOrNull()
+    }
+
+    private fun extractStorageGetterFromInvokes(
+        methodData: MethodData,
+        packageName: String,
+        infoClass: Class<*>
+    ): Method? {
+        return methodData.invokes.mapNotNull { invokeData ->
+            runCatching { invokeData.getMethodInstance(context.hostClassLoader()) }.getOrNull()
+        }.filter { isStorageGetter(it, packageName, infoClass) }
+            .distinctBy { it.toGenericString() }
+            .singleOrNull()
+    }
+
+    private fun locateStorageGetterBySubCoreString(
+        packageName: String,
+        infoClass: Class<*>
+    ): Method? {
+        return runCatching {
+            context.dexKitBridge().findMethod(
+                FindMethod().apply {
+                    matcher(MethodMatcher().apply {
+                        usingStrings(listOf("MicroMsg.SubCoreMassSend"))
+                    })
+                }
+            ).mapNotNull { data ->
+                KavaReflector.loadClass(data.className, context.hostClassLoader())
+            }.distinct()
+                .flatMap { clazz -> KavaReflector.declaredMethods(clazz) }
+                .filter { isStorageGetter(it, packageName, infoClass) }
+                .distinctBy { it.toGenericString() }
+                .singleOrNull()
+        }.getOrNull()
+    }
+
+    private fun locateStorageGetterLegacy(packageName: String, infoClass: Class<*>): Method? {
+        val coreClass = KavaReflector.loadClass("$packageName.k0", context.hostClassLoader()) ?: return null
+        return KavaReflector.declaredMethods(coreClass)
+            .singleOrNull { isStorageGetter(it, packageName, infoClass) }
+    }
+
+    private fun isStorageGetter(method: Method, packageName: String, infoClass: Class<*>): Boolean {
+        return Modifier.isStatic(method.modifiers) &&
+            method.parameterTypes.isEmpty() &&
+            method.declaringClass.name.substringBeforeLast('.', "") == packageName &&
+            method.returnType.name.substringBeforeLast('.', "") == packageName &&
+            method.returnType != method.declaringClass &&
+            findImageBuilder(method.returnType, infoClass) != null
+    }
+
+    private fun findImageBuilder(storageClass: Class<*>, infoClass: Class<*>): Method? {
+        return KavaReflector.declaredMethods(storageClass).singleOrNull { method ->
+            val types = method.parameterTypes
+            !Modifier.isStatic(method.modifiers) &&
+                method.returnType == infoClass && types.size == 4 &&
+                types[0] == String::class.java && types[1] == String::class.java &&
+                types[2] == Int::class.javaPrimitiveType && types[3] == Int::class.javaPrimitiveType
+        }
+    }
+
+    private fun findLimitServiceGetter(
+        coreClass: Class<*>,
+        storageClass: Class<*>?,
+        packageName: String
+    ): Method? {
+        return KavaReflector.declaredMethods(coreClass).singleOrNull { method ->
+            Modifier.isStatic(method.modifiers) &&
+                method.parameterTypes.isEmpty() &&
+                method.returnType != coreClass &&
+                method.returnType != storageClass &&
+                method.returnType.name.substringBeforeLast('.', "") == packageName &&
+                findLimitMethod(method.returnType) != null
+        }
+    }
+
+    private fun findLimitMethod(limitServiceClass: Class<*>): Method? {
+        return KavaReflector.declaredMethods(limitServiceClass).singleOrNull { method ->
+            !Modifier.isStatic(method.modifiers) &&
+                method.parameterTypes.isEmpty() &&
+                method.returnType == Int::class.javaPrimitiveType
+        }
+    }
+
+    private fun resolveInfoFields(
+        infoClass: Class<*>,
+        infoConstructor: Constructor<*>
+    ): InfoFields? {
+        val emojiBytesField = KavaReflector.declaredFields(infoClass)
+            .singleOrNull { !Modifier.isStatic(it.modifiers) && it.type == ByteArray::class.java }
+            ?: KavaReflector.findFieldRecursive(infoClass, "y")
+                ?.takeIf { it.type == ByteArray::class.java }
+            ?: return null
+        resolveInfoFieldsFromCursor(infoClass, infoConstructor, emojiBytesField)?.let { return it }
+        return resolveInfoFieldsLegacy(infoClass, emojiBytesField)
+    }
+
+    /**
+     * 通过 MasSendInfo.convertFrom(Cursor) 按固定列序动态映射所有混淆字段：
+     * 1=status, 4=filename(content), 6=tolist, 7=tolistcount, 8=msgtype,
+     * 9=mediatime, 11=datalen, 14=reserved1。
+     */
+    private fun resolveInfoFieldsFromCursor(
+        infoClass: Class<*>,
+        infoConstructor: Constructor<*>,
+        emojiBytesField: Field
+    ): InfoFields? {
+        val convertFrom = KavaReflector.declaredMethods(infoClass).singleOrNull { method ->
+            !Modifier.isStatic(method.modifiers) &&
+                method.returnType == Void.TYPE &&
+                method.parameterTypes.size == 1 &&
+                method.parameterTypes[0] == Cursor::class.java
+        } ?: return null
+        return runCatching {
+            val probe = KavaReflector.newInstance(infoConstructor) ?: return null
+            val cursor = Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java)
+            ) { _, method, args ->
+                val col = (args?.getOrNull(0) as? Number)?.toInt() ?: -1
+                when (method.name) {
+                    "getString" -> "$CURSOR_STR_PREFIX$col"
+                    "getInt" -> CURSOR_INT_BASE + col
+                    "getLong" -> CURSOR_INT_BASE.toLong() + col
+                    else -> defaultReturnValue(method.returnType)
+                }
+            }
+            KavaReflector.invokeOrThrow(convertFrom, probe, cursor)
+            val fields = KavaReflector.declaredFields(infoClass)
+                .filter { !Modifier.isStatic(it.modifiers) }
+            val stringByCol = HashMap<Int, Field>()
+            val intByCol = HashMap<Int, Field>()
+            for (field in fields) {
+                when (field.type) {
+                    String::class.java -> {
+                        val value = KavaReflector.readField(field, probe) as? String ?: continue
+                        if (value.startsWith(CURSOR_STR_PREFIX)) {
+                            value.removePrefix(CURSOR_STR_PREFIX).toIntOrNull()?.let { col ->
+                                stringByCol[col] = field
+                            }
+                        }
+                    }
+                    Int::class.javaPrimitiveType -> {
+                        val value = (KavaReflector.readField(field, probe) as? Number)?.toInt()
+                            ?: continue
+                        val col = value - CURSOR_INT_BASE
+                        if (col in 0..32) intByCol[col] = field
+                    }
+                }
+            }
+            InfoFields(
+                statusField = intByCol[1] ?: return null,
+                contentField = stringByCol[4] ?: return null,
+                contactField = stringByCol[6] ?: return null,
+                countField = intByCol[7] ?: return null,
+                msgTypeField = intByCol[8] ?: return null,
+                durationField = intByCol[9] ?: return null,
+                dataLenField = intByCol[11] ?: return null,
+                videoReservedField = intByCol[14] ?: return null,
+                emojiBytesField = emojiBytesField
+            )
+        }.getOrNull()
+    }
+
+    private fun resolveInfoFieldsLegacy(infoClass: Class<*>, emojiBytesField: Field): InfoFields? {
+        fun intField(name: String): Field? =
+            KavaReflector.findFieldRecursive(infoClass, name)
+                ?.takeIf { it.type == Int::class.javaPrimitiveType }
+
+        fun stringField(name: String): Field? =
+            KavaReflector.findFieldRecursive(infoClass, name)
+                ?.takeIf { it.type == String::class.java }
+
+        return InfoFields(
+            statusField = intField("e") ?: return null,
+            contentField = stringField("h") ?: return null,
+            contactField = stringField("j") ?: stringField("m") ?: return null,
+            countField = intField("n") ?: return null,
+            msgTypeField = intField("o") ?: return null,
+            durationField = intField("p") ?: return null,
+            dataLenField = intField("r") ?: return null,
+            videoReservedField = intField("u") ?: return null,
+            emojiBytesField = emojiBytesField
+        )
+    }
+
+    private fun defaultReturnValue(type: Class<*>): Any? {
+        if (!type.isPrimitive || type == Void.TYPE) return null
+        return when (type) {
+            java.lang.Boolean.TYPE -> false
+            java.lang.Byte.TYPE -> 0.toByte()
+            java.lang.Short.TYPE -> 0.toShort()
+            java.lang.Integer.TYPE -> 0
+            java.lang.Long.TYPE -> 0L
+            java.lang.Float.TYPE -> 0f
+            java.lang.Double.TYPE -> 0.0
+            java.lang.Character.TYPE -> '\u0000'
+            else -> null
+        }
     }
 
     private fun isSceneConstructor(constructor: Constructor<*>): Boolean {
@@ -798,6 +1371,20 @@ class OfficialMassSendSender(
             types[1] == Boolean::class.javaPrimitiveType &&
             types[2] == Int::class.javaPrimitiveType &&
             types[0].name.substringBeforeLast('.', "") == constructor.declaringClass.name.substringBeforeLast('.', "")
+    }
+
+    private fun isSceneEndMethod(method: Method): Boolean {
+        return !Modifier.isStatic(method.modifiers) &&
+            method.name == "onGYNetEnd" &&
+            method.returnType == Void.TYPE &&
+            method.parameterTypes.size == 6
+    }
+
+    private fun isDoSceneMethod(method: Method): Boolean {
+        return !Modifier.isStatic(method.modifiers) &&
+            method.name == "doScene" &&
+            method.returnType == Int::class.javaPrimitiveType &&
+            method.parameterTypes.size == 2
     }
 
     private fun buildEmojiBytes(
@@ -816,20 +1403,41 @@ class OfficialMassSendSender(
         return KavaReflector.invoke(runtime.toByteArrayMethod, value) as? ByteArray
     }
 
-    private fun write(target: Any, name: String, value: Any?) {
-        KavaReflector.findFieldRecursive(target.javaClass, name)?.let { field ->
-            KavaReflector.writeField(field, target, value)
-        }
+    private fun readIntField(field: Field?, target: Any?): Int {
+        if (field == null || target == null) return -1
+        return (KavaReflector.readField(field, target) as? Number)?.toInt() ?: -1
     }
+
+    private data class CreatedMassSendInfo(
+        val info: Any,
+        val sceneMode: Int
+    )
+
+    private data class InfoFields(
+        val statusField: Field,
+        val contentField: Field,
+        val contactField: Field,
+        val countField: Field,
+        val msgTypeField: Field,
+        val durationField: Field,
+        val dataLenField: Field,
+        val videoReservedField: Field,
+        val emojiBytesField: Field
+    )
+
+    private data class ParsedProtobufFields(
+        val strings: Map<Int, String>,
+        val ints: Map<Int, Int>
+    )
 
     private data class MassSendRuntime(
         val sceneConstructor: Constructor<*>,
         val infoConstructor: Constructor<*>,
+        val doSceneMethod: Method?,
         val sceneEndMethod: Method,
-        val statusField: Field,
-        val storage: Any?,
+        val infoFields: InfoFields,
+        val storageGetter: Method?,
         val imageBuilder: Method?,
-        val contactField: String,
         val limitServiceGetter: Method?,
         val limitMethod: Method?,
         val emojiRuntime: MassSendEmojiRuntime? = null,
@@ -893,10 +1501,15 @@ class OfficialMassSendSender(
     companion object {
         private const val PREFS_NAME = "Hchat_selected_message_method_cache"
         private const val CACHE_ANCHOR = "official_mass_send_anchor_v1"
-        private const val CACHE_EMOJI_CALLBACK = "official_mass_send_emoji_callback_v1"
-        private const val CACHE_EMOJI_SPEC = "official_mass_send_emoji_spec_v1"
+        private const val CACHE_STORAGE_GETTER = "official_mass_send_storage_getter_v1"
+        private const val CACHE_EMOJI_CALLBACK = "official_mass_send_emoji_callback_v3"
+        private const val CACHE_EMOJI_SPEC = "official_mass_send_emoji_spec_v3"
         private const val CACHE_NATIVE_DISPATCHER_GETTER = "official_mass_send_dispatcher_getter_v1"
         private const val CACHE_NATIVE_SUBMIT = "official_mass_send_submit_v1"
+        private const val HOOK_ID_SCENE_END = "selected_messages.official_mass_send.scene_end"
+        private const val HOOK_ID_DO_SCENE = "selected_messages.official_mass_send.do_scene"
+        private const val CURSOR_STR_PREFIX = "__hchat_mass_col_"
+        private const val CURSOR_INT_BASE = 0x48430000
         private const val DEFAULT_CONTACT_LIMIT = 500
         private const val NEXT_SEND_DELAY_MS = 500L
         private const val IMAGE_ORIGINAL_MODE = 1

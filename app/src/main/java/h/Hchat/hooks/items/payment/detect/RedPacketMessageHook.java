@@ -1,17 +1,22 @@
 package h.Hchat.hooks.items.payment.detect;
 
+import h.Hchat.hooks.core.MethodHook;
 import android.text.TextUtils;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.api.core.WeChatApis;
+import h.Hchat.hooks.api.message.WeChatMessageParseApi;
+import h.Hchat.hooks.api.model.WeChatParsedMessage;
 import h.Hchat.hooks.core.HookRegistry;
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime;
 import h.Hchat.hooks.items.payment.core.RedPacketSettings;
 import h.Hchat.utils.KavaReflector;
+import h.Hchat.utils.XmlValueReader;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 
-import de.robv.android.xposed.XC_MethodHook;
 
 /**
  * AddMsg 消息预监听。
@@ -33,6 +38,7 @@ public class RedPacketMessageHook {
 
     private final DexFinder dexFinder;
     private final RedPacketSettings settings;
+    private final WeChatMessageParseApi parser;
     private final LoginProvider loginProvider;
     private final RedPacketDetectedCallback callback;
     private final Logger logger;
@@ -47,6 +53,8 @@ public class RedPacketMessageHook {
     ) {
         this.dexFinder = dexFinder;
         this.settings = settings;
+        WeChatMessageParseApi shared = WeChatApis.messageParser();
+        this.parser = shared != null ? shared : new WeChatMessageParseApi();
         this.loginProvider = loginProvider;
         this.callback = callback;
         this.logger = logger;
@@ -67,13 +75,13 @@ public class RedPacketMessageHook {
 
                 final List<Integer> addMsgArgIndexes = new ArrayList<>();
                 for (int i = 0; i < parameterTypes.length; i++) {
-                    if (RedPacketReflector.isLikelyAddMsgClass(parameterTypes[i])) {
+                    if (parser.isLikelyAddMsgClass(parameterTypes[i])) {
                         addMsgArgIndexes.add(i);
                     }
                 }
                 if (addMsgArgIndexes.isEmpty()) continue;
 
-                HookRegistry.get().hook(method, new XC_MethodHook() {
+                HookRegistry.get().hook(method, new MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (param.args == null) return;
@@ -97,61 +105,16 @@ public class RedPacketMessageHook {
         if (addMsg == null) return;
 
         try {
-            String content = RedPacketReflector.findAddMsgContent(addMsg);
-            if (TextUtils.isEmpty(content) || !content.contains("<wcpayinfo>")) return;
-
-            String xml = content;
-            int index = content.indexOf(":\n");
-            if (index > 0 && content.indexOf("<") > index) {
-                xml = content.substring(index + 2);
-            }
-
-            String nativeUrl = RedPacketParser.getXmlParamByTag(xml, "nativeurl");
-            log("AddMsg wcpayinfo nativeurl="
-                    + (TextUtils.isEmpty(nativeUrl) ? "EMPTY" : nativeUrl.substring(0, Math.min(50, nativeUrl.length()))));
-
-            if (TextUtils.isEmpty(nativeUrl)) {
-                String altNativeUrl = RedPacketParser.getXmlParamByTag(content, "nativeurl");
-                log("  原始content中nativeurl="
-                        + (TextUtils.isEmpty(altNativeUrl) ? "EMPTY" : altNativeUrl.substring(0, Math.min(50, altNativeUrl.length()))));
-                if (!TextUtils.isEmpty(altNativeUrl)) {
-                    nativeUrl = altNativeUrl;
-                    xml = content;
-                }
-            }
-
-            if (TextUtils.isEmpty(nativeUrl)) {
-                log("  放弃: 无法提取nativeurl");
-                return;
-            }
-
-            String from = RedPacketReflector.readObjFieldString(addMsg, "e");
-            String to = RedPacketReflector.readObjFieldString(addMsg, "f");
+            if (!parser.findAddMsgContent(addMsg).contains("<nativeurl")) return;
             String my = loginProvider != null ? loginProvider.getLoginWxid() : "";
-
-            String talker = from;
-            if (RedPacketParser.isGroupTalker(to)) {
-                talker = to;
-            } else if (RedPacketParser.isGroupTalker(from)) {
-                talker = from;
-            } else if (!TextUtils.isEmpty(my) && my.equals(from) && !TextUtils.isEmpty(to)) {
-                talker = to;
-            }
-            if (TextUtils.isEmpty(talker)) talker = to;
-
-            String sender = RedPacketParser.getXmlParamByTag(xml, "fromusername");
-            if (TextUtils.isEmpty(sender) && !TextUtils.isEmpty(content)) {
-                int prefixEnd = content.indexOf(":\n");
-                if (prefixEnd > 0) sender = content.substring(0, prefixEnd);
-            }
-            if (TextUtils.isEmpty(sender)) sender = from;
-            sender = RedPacketParser.normalizeUsername(sender);
-            talker = RedPacketParser.normalizeUsername(talker);
-            String exclusiveRecvUser = RedPacketParser.getXmlParamByTag(xml, "exclusive_recv_username");
-
-            log("  from=" + from + " to=" + to + " talker=" + talker + " sender=" + sender);
+            WeChatParsedMessage parsed = parser.parseAddMsg(addMsg, my);
+            if (parsed == null || !parsed.redPacketMessage || parsed.nativeUrl.isEmpty()
+                    || MessageBlockRuntime.shouldSuppress(parsed)) return;
+            String sender = XmlValueReader.getAppMsgValue(parsed.xml, "fromusername");
+            if (TextUtils.isEmpty(sender)) sender = parsed.sender;
             if (callback != null) {
-                callback.onDetected("AddMsg", xml, sender, talker, nativeUrl, exclusiveRecvUser);
+                callback.onDetected("AddMsg", parsed.xml, RedPacketParser.normalizeUsername(sender),
+                        parsed.talker, parsed.nativeUrl, parsed.exclusiveRecvUser);
             }
         } catch (Throwable e) {
             log("ERROR handleAddMsg: " + e.getMessage());

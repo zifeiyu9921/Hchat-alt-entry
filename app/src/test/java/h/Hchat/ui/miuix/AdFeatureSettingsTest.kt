@@ -20,7 +20,9 @@ class AdFeatureSettingsTest {
     fun adFeaturesAreRegisteredOptInAndTheirPreferencesAreBackedUp() {
         assertFalse(RemoveSubscribeAdsFeature.DEFAULT_ENABLE)
         assertFalse(RemoveArticleAdsFeature.DEFAULT_ENABLE)
-        assertEquals(RemoveSubscribeAdsFeature.SUPPORTED_WECHAT_VERSION, RemoveArticleAdsFeature.SUPPORTED_WECHAT_VERSION)
+        val versions = setOf("8.0.80", "8.0.81")
+        assertEquals(versions, RemoveSubscribeAdsFeature.SUPPORTED_WECHAT_VERSIONS)
+        assertEquals(versions, RemoveArticleAdsFeature.SUPPORTED_WECHAT_VERSIONS)
         val ids = FeatureRegistry.createDefaultManager().features().map { it.featureId() }.toSet()
         assertTrue(ids.contains(RemoveSubscribeAdsFeature.ID))
         assertTrue(ids.contains(RemoveArticleAdsFeature.ID))

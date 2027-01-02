@@ -164,12 +164,9 @@ class MessageBlockSettings(context: Context?) {
         }
     }
 
-    fun bindingMatches(binding: MessageBlockBinding, talker: String?, sender: String?): Boolean {
-        if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(sender)) return false
-        return when (binding.targetType) {
-            TARGET_GROUP_MEMBER -> isGroupMemberTarget(binding.targetId, talker, sender)
-            else -> targetMatches(binding.targetId, talker, sender)
-        }
+    internal fun lookupKey(target: String): String {
+        val (group, member) = parseGroupMemberToken(target) ?: return target
+        return "$group/$member"
     }
 
     private fun splitTokens(value: String): List<String> {

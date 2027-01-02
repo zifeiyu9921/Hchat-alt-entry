@@ -1,19 +1,28 @@
 package h.Hchat.hooks.api.runtime;
 
-import android.database.Cursor;
 import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
+import android.view.View;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.api.media.WeChatInternalServices;
+import h.Hchat.utils.HLog;
 import h.Hchat.utils.KavaReflector;
 
+import java.lang.ref.Reference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +35,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * 通过 DexKit 定位 MMKernel/CoreStorage/SqliteDB wrapper，运行时懒加载数据库对象。
  */
 public final class WeChatDatabaseApi {
+    private static final int MAX_STORAGE_SEARCH_DEPTH = 4;
+    private static final int MAX_STORAGE_SEARCH_NODES = 256;
+    private static final int MAX_DB_WRAPPER_SEARCH_DEPTH = 5;
+    private static final int MAX_DB_WRAPPER_SEARCH_NODES = 512;
+
     public interface Logger {
         void log(String message);
     }
@@ -38,6 +52,7 @@ public final class WeChatDatabaseApi {
     private volatile Object messageStorage;
     private volatile Method messageTableMethod;
     private volatile Method nativeMessageByIdMethod;
+    private volatile boolean legacyNativeMessageByIdUnavailable;
     private volatile Object nativeMessageUpdateStorage;
     private volatile Method nativeMessageUpdateMethod;
     private volatile List<Method> insertMethods;
@@ -197,6 +212,10 @@ public final class WeChatDatabaseApi {
     }
 
     public Object nativeMessageById(long msgId) {
+        return nativeMessageById(null, msgId);
+    }
+
+    public Object nativeMessageById(String talker, long msgId) {
         if (msgId <= 0L || dexFinder == null || dexFinder.localMessageClass == null) return null;
         if (!ensureReady()) return null;
 
@@ -205,20 +224,63 @@ public final class WeChatDatabaseApi {
         Object value = invokeNativeMessageById(storage, method, msgId);
         if (value != null) return value;
 
-        storage = getCoreStorage();
-        if (storage == null) return null;
-        Set<Object> visited = new HashSet<>();
-        for (Object candidate : storageFieldObjects(storage)) {
-            if (candidate == null || visited.contains(candidate)) continue;
-            visited.add(candidate);
-            method = findNativeMessageByIdMethod(candidate);
-            value = invokeNativeMessageById(candidate, method, msgId);
-            if (value == null) continue;
-            messageStorage = candidate;
-            nativeMessageByIdMethod = method;
-            return value;
+        if (dexFinder.nativeMessageByIdMethod != null) {
+            value = invokeMsgFeatureGetById(talker, msgId);
+            if (value != null) return value;
+        }
+
+        if (!legacyNativeMessageByIdUnavailable) {
+            storage = getCoreStorage();
+            if (storage != null) {
+                boolean foundCandidateMethod = false;
+                Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+                for (Object candidate : storageFieldObjects(storage)) {
+                    if (candidate == null || !visited.add(candidate)) continue;
+                    method = findNativeMessageByIdMethod(candidate);
+                    if (method == null) continue;
+                    foundCandidateMethod = true;
+                    value = invokeNativeMessageById(candidate, method, msgId);
+                    if (value == null) continue;
+                    messageStorage = candidate;
+                    nativeMessageByIdMethod = method;
+                    return value;
+                }
+                if (!foundCandidateMethod) {
+                    legacyNativeMessageByIdUnavailable = true;
+                }
+            }
         }
         return null;
+    }
+
+    private Object invokeMsgFeatureGetById(String talker, long msgId) {
+        Method featureMethod = dexFinder != null ? dexFinder.nativeMessageByIdMethod : null;
+        if (featureMethod == null || dexFinder.localMessageClass == null) return null;
+        Object service = WeChatInternalServices.getService(
+                dexFinder, featureMethod.getDeclaringClass());
+        if (service == null && !KavaReflector.isStatic(featureMethod)) return null;
+        String effectiveTalker = !TextUtils.isEmpty(talker) ? talker : "talker-ignore";
+        try {
+            Class<?>[] params = featureMethod.getParameterTypes();
+            Object value;
+            if (params.length == 3) {
+                value = KavaReflector.invoke(
+                        featureMethod, service, effectiveTalker, msgId, Boolean.TRUE);
+            } else if (params.length == 2) {
+                value = KavaReflector.invoke(featureMethod, service, effectiveTalker, msgId);
+            } else {
+                return null;
+            }
+            if (!dexFinder.localMessageClass.isInstance(value)) return null;
+            Object idField = KavaReflector.readField(value, "field_msgId");
+            if (idField instanceof Number && ((Number) idField).longValue() <= 0L) {
+                return null;
+            }
+            return value;
+        } catch (Throwable e) {
+            log("MsgFeatureService 读取原生消息异常: " + e.getMessage() + " msgId=" + msgId);
+            return null;
+        }
     }
 
     public boolean updateNativeMessageContent(long msgId, String content, Object sourceMessage) {
@@ -244,6 +306,17 @@ public final class WeChatDatabaseApi {
             Object result = KavaReflector.invokeOrThrow(method, storage, msgId, nativeMessage);
             int rows = result instanceof Number ? ((Number) result).intValue() : 0;
             if (rows > 0) return true;
+            for (Method alt : findAllNativeMessageUpdateMethods(storage, nativeMessage)) {
+                if (alt.equals(method)) continue;
+                try {
+                    Object altResult = KavaReflector.invokeOrThrow(alt, storage, msgId, nativeMessage);
+                    int altRows = altResult instanceof Number ? ((Number) altResult).intValue() : 0;
+                    if (altRows > 0) {
+                        nativeMessageUpdateMethod = alt;
+                        return true;
+                    }
+                } catch (Throwable ignored) {}
+            }
             KavaReflector.writeField(contentField, nativeMessage, oldContent);
             return false;
         } catch (Throwable e) {
@@ -253,10 +326,38 @@ public final class WeChatDatabaseApi {
         }
     }
 
+    private List<Method> findAllNativeMessageUpdateMethods(Object candidate, Object nativeMessage) {
+        List<Method> methods = new ArrayList<>();
+        if (candidate == null || nativeMessage == null) return methods;
+        Class<?> cur = candidate.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Method method : KavaReflector.declaredMethods(cur)) {
+                if (isNativeMessageUpdateMethod(method, nativeMessage)) {
+                    methods.add(KavaReflector.accessible(method));
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        return methods;
+    }
+
     public Object storageObjectForMethod(Method method) {
         if (method == null) return null;
         Class<?> owner = method.getDeclaringClass();
         if (owner == null) return null;
+        // 会话存储由 MessengerFoundation 按账号懒加载。每次操作都取当前实例，避免复用上个账号的对象。
+        Method getter = dexFinder != null ? dexFinder.conversationStorageGetter : null;
+        if (getter != null && getter.getReturnType() == owner) {
+            Object service = WeChatInternalServices.getService(dexFinder, getter.getDeclaringClass());
+            if (service == null) return null;
+            try {
+                Object conversation = KavaReflector.invokeOrThrow(getter, service);
+                return owner.isInstance(conversation) ? conversation : null;
+            } catch (Throwable e) {
+                HLog.e("[Hchat:Database] 获取原生会话存储失败: " + getter, e);
+                return null;
+            }
+        }
         String cacheKey = owner.getName();
         Object cached = storageObjectCache.get(cacheKey);
         if (cached != null) {
@@ -265,23 +366,131 @@ public final class WeChatDatabaseApi {
             }
             storageObjectCache.remove(cacheKey);
         }
+        Object msgStorage = messageStorage;
+        if (msgStorage != null && owner.isInstance(msgStorage)) {
+            storageObjectCache.put(cacheKey, msgStorage);
+            return msgStorage;
+        }
+        Object fromService = findMessengerServiceStorageObject(owner);
+        if (fromService != null) {
+            storageObjectCache.put(cacheKey, fromService);
+            return fromService;
+        }
         Object storage = getCoreStorage();
-        if (storage == null) return null;
-
-        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        ArrayDeque<Object> queue = new ArrayDeque<>();
-        queue.add(storage);
-        while (!queue.isEmpty()) {
-            Object current = queue.removeFirst();
-            if (current == null || visited.contains(current)) continue;
-            visited.add(current);
-            if (owner.isInstance(current)) {
-                storageObjectCache.put(cacheKey, current);
-                return current;
+        if (storage != null) {
+            Object found = findNestedStorageObject(
+                    storage, owner, MAX_STORAGE_SEARCH_DEPTH, MAX_STORAGE_SEARCH_NODES);
+            if (found != null) {
+                storageObjectCache.put(cacheKey, found);
+                return found;
             }
-            enqueueNestedObjects(current, queue, visited);
+        }
+        Object directService = dexFinder != null
+                ? h.Hchat.hooks.api.media.WeChatInternalServices.getService(dexFinder, owner)
+                : null;
+        if (directService != null && owner.isInstance(directService)) {
+            storageObjectCache.put(cacheKey, directService);
+            return directService;
         }
         return null;
+    }
+
+    private Object findMessengerServiceStorageObject(Class<?> owner) {
+        if (dexFinder == null || owner == null) return null;
+        Method convGetter = dexFinder.conversationStorageGetterMethod;
+        if (convGetter != null
+                && !KavaReflector.isStatic(convGetter)
+                && convGetter.getParameterTypes().length == 0
+                && isCompatibleStorageReturnType(convGetter.getReturnType(), owner)) {
+            Object service = h.Hchat.hooks.api.media.WeChatInternalServices.getService(
+                    dexFinder, convGetter.getDeclaringClass());
+            if (service != null) {
+                Object value = KavaReflector.invoke(convGetter, service);
+                if (value != null && owner.isInstance(value)) {
+                    return value;
+                }
+            }
+        }
+        List<Class<?>> serviceClasses = new ArrayList<>(2);
+        if (convGetter != null && convGetter.getDeclaringClass() != null) {
+            serviceClasses.add(convGetter.getDeclaringClass());
+        }
+        Method contactGetter = dexFinder.contactStorageGetterMethod;
+        if (contactGetter != null
+                && contactGetter.getDeclaringClass() != null
+                && !serviceClasses.contains(contactGetter.getDeclaringClass())) {
+            serviceClasses.add(contactGetter.getDeclaringClass());
+        }
+        for (Class<?> serviceClass : serviceClasses) {
+            Object service = h.Hchat.hooks.api.media.WeChatInternalServices.getService(
+                    dexFinder, serviceClass);
+            Object resolved = findStorageInService(service, owner);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+        return null;
+    }
+
+    private Object findStorageInService(Object service, Class<?> owner) {
+        if (service == null || owner == null) return null;
+        if (owner.isInstance(service)) return service;
+        Class<?> cur = service.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field field : KavaReflector.declaredFields(cur)) {
+                if (KavaReflector.isStatic(field)) continue;
+                Class<?> fieldType = field.getType();
+                if (shouldSkipNestedFieldType(fieldType)) continue;
+                Object value = KavaReflector.readField(field, service);
+                if (value != null && owner.isInstance(value)) {
+                    return value;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        List<Method> compatibleGetters = new ArrayList<>();
+        cur = service.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Method candidate : KavaReflector.declaredMethods(cur)) {
+                if (KavaReflector.isStatic(candidate) || candidate.getParameterTypes().length != 0) {
+                    continue;
+                }
+                Class<?> returnType = candidate.getReturnType();
+                if (returnType == owner) {
+                    Object value = KavaReflector.invoke(candidate, service);
+                    if (value != null && owner.isInstance(value)) {
+                        return value;
+                    }
+                } else if (isCompatibleStorageReturnType(returnType, owner)) {
+                    compatibleGetters.add(candidate);
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        for (Method getter : compatibleGetters) {
+            Object value = KavaReflector.invoke(getter, service);
+            if (value != null && owner.isInstance(value)) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isCompatibleStorageReturnType(Class<?> returnType, Class<?> owner) {
+        if (returnType == null
+                || owner == null
+                || returnType == void.class
+                || returnType == Object.class
+                || returnType.isPrimitive()
+                || returnType.isArray()) {
+            return false;
+        }
+        if (owner.isAssignableFrom(returnType)) {
+            return true;
+        }
+        return returnType.isAssignableFrom(owner)
+                && (returnType.isInterface()
+                        || returnType.getName().startsWith("com.tencent.mm.storage."));
     }
 
     public List<String> messageTables() {
@@ -460,9 +669,9 @@ public final class WeChatDatabaseApi {
                 try {
                     if (KavaReflector.isStatic(field)) continue;
                     Class<?> type = field.getType();
-                    if (type == null || type.isPrimitive() || type == String.class) continue;
+                    if (shouldSkipNestedFieldType(type)) continue;
                     Object value = KavaReflector.readField(field, storage);
-                    if (value != null) result.add(value);
+                    if (value != null && !shouldSkipNestedObject(value)) result.add(value);
                 } catch (Throwable ignored) {}
             }
             cur = cur.getSuperclass();
@@ -582,15 +791,34 @@ public final class WeChatDatabaseApi {
         return null;
     }
 
+    private Object findNestedStorageObject(Object root, Class<?> owner, int maxDepth, int maxNodes) {
+        if (root == null || owner == null) return null;
+        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        ArrayDeque<SearchNode> queue = new ArrayDeque<>();
+        queue.add(new SearchNode(root, 0));
+        while (!queue.isEmpty() && visited.size() < maxNodes) {
+            SearchNode node = queue.removeFirst();
+            Object current = node.value;
+            if (current == null || !visited.add(current)) continue;
+            if (owner.isInstance(current)) {
+                return current;
+            }
+            if (node.depth < maxDepth) {
+                enqueueNestedObjects(current, node.depth + 1, owner, queue, visited, maxNodes);
+            }
+        }
+        return null;
+    }
+
     private Object findDbWrapper(Object storage) {
         if (storage == null || dexFinder.sqliteDbWrapperClass == null) return null;
         Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        ArrayDeque<Object> queue = new ArrayDeque<>();
-        queue.add(storage);
-        while (!queue.isEmpty()) {
-            Object current = queue.removeFirst();
-            if (current == null || visited.contains(current)) continue;
-            visited.add(current);
+        ArrayDeque<SearchNode> queue = new ArrayDeque<>();
+        queue.add(new SearchNode(storage, 0));
+        while (!queue.isEmpty() && visited.size() < MAX_DB_WRAPPER_SEARCH_NODES) {
+            SearchNode node = queue.removeFirst();
+            Object current = node.value;
+            if (current == null || !visited.add(current)) continue;
 
             if (dexFinder.sqliteDbWrapperClass.isInstance(current)) {
                 return current;
@@ -601,28 +829,94 @@ public final class WeChatDatabaseApi {
                 return current;
             }
 
-            enqueueNestedObjects(current, queue, visited);
+            if (node.depth < MAX_DB_WRAPPER_SEARCH_DEPTH) {
+                enqueueNestedObjects(
+                        current,
+                        node.depth + 1,
+                        dexFinder.sqliteDbWrapperClass,
+                        queue,
+                        visited,
+                        MAX_DB_WRAPPER_SEARCH_NODES);
+            }
         }
         return null;
     }
 
     private void enqueueNestedObjects(Object source,
-                                      ArrayDeque<Object> queue,
-                                      Set<Object> visited) {
+                                      int nextDepth,
+                                      Class<?> targetType,
+                                      ArrayDeque<SearchNode> queue,
+                                      Set<Object> visited,
+                                      int maxNodes) {
         Class<?> cur = source.getClass();
         while (cur != null && cur != Object.class) {
             for (Field field : KavaReflector.declaredFields(cur)) {
                 try {
                     if (KavaReflector.isStatic(field)) continue;
                     Class<?> type = field.getType();
-                    if (type == null || type.isPrimitive() || type == String.class) continue;
+                    if (shouldSkipNestedFieldType(type)) continue;
                     Object value = KavaReflector.readField(field, source);
-                    if (value != null && !visited.contains(value)) {
-                        queue.addLast(value);
+                    if (value == null || visited.contains(value)) continue;
+                    if (targetType != null && targetType.isInstance(value)) {
+                        queue.addFirst(new SearchNode(value, nextDepth));
+                        return;
+                    }
+                    if (shouldSkipNestedObject(value)) continue;
+                    if (queue.size() < maxNodes * 2) {
+                        queue.addLast(new SearchNode(value, nextDepth));
                     }
                 } catch (Throwable ignored) {}
             }
             cur = cur.getSuperclass();
+        }
+    }
+
+    private static boolean shouldSkipNestedFieldType(Class<?> type) {
+        if (type == null || type.isPrimitive() || type.isArray() || type.isEnum()) return true;
+        return type == String.class
+                || Number.class.isAssignableFrom(type)
+                || type == Boolean.class
+                || type == Character.class;
+    }
+
+    private static boolean shouldSkipNestedObject(Object value) {
+        if (value == null) return true;
+        if (value instanceof CharSequence
+                || value instanceof Number
+                || value instanceof Boolean
+                || value instanceof Character
+                || value instanceof Collection
+                || value instanceof Map
+                || value instanceof Reference
+                || value instanceof Class
+                || value instanceof Member
+                || value instanceof Thread
+                || value instanceof Handler
+                || value instanceof Looper
+                || value instanceof Context
+                || value instanceof View) {
+            return true;
+        }
+        Class<?> clazz = value.getClass();
+        if (clazz.isPrimitive() || clazz.isArray() || clazz.isEnum()) return true;
+        String name = clazz.getName();
+        return name.startsWith("java.")
+                || name.startsWith("javax.")
+                || name.startsWith("android.")
+                || name.startsWith("androidx.")
+                || name.startsWith("kotlin.")
+                || name.startsWith("kotlinx.")
+                || name.startsWith("dalvik.")
+                || name.startsWith("sun.");
+    }
+
+    private static final class SearchNode {
+        final Object value;
+        final int depth;
+
+        SearchNode(Object value, int depth) {
+            this.value = value;
+            this.depth = depth;
         }
     }
 

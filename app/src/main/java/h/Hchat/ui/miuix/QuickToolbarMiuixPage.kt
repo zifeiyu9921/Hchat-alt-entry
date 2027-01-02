@@ -13,8 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,7 +69,7 @@ internal fun QuickToolbarMiuixPage(
     }
     var hiddenItems by remember { mutableStateOf(initial.hiddenItems) }
 
-    val listState = rememberLazyListState()
+    val tabs = rememberSettingsTabs("基础设置", "外观样式", "功能管理")
     val scrollBehavior = MiuixScrollBehavior()
 
     PageScaffold(
@@ -80,18 +78,18 @@ internal fun QuickToolbarMiuixPage(
         scrollBehavior = scrollBehavior,
         bottomBar = { BottomActionBar("返回", onBack) }
     ) { padding ->
-        LazyColumn(
+        SettingsTabColumn(
+            tabs = tabs,
+            showTabs = enabled,
             modifier = Modifier
                 .fillMaxSize()
                 .nestedScroll(scrollBehavior.nestedScrollConnection),
-            state = listState,
             contentPadding = PaddingValues(
                 top = padding.calculateTopPadding() + 8.dp,
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "基础设置") }
-            item {
+            if (!enabled || tabs.selectedIndex == 0) item {
                 SettingsCard {
                     SwitchRow(
                         checked = enabled,
@@ -127,7 +125,7 @@ internal fun QuickToolbarMiuixPage(
                 }
             }
 
-            if (enabled) {
+            if (enabled && tabs.selectedIndex == 1) {
                 item { SmallTitle(text = "玻璃效果") }
                 item {
                     SettingsCard {
@@ -300,8 +298,9 @@ internal fun QuickToolbarMiuixPage(
                         )
                     }
                 }
+            }
 
-                item { SmallTitle(text = "功能项管理") }
+            if (enabled && tabs.selectedIndex == 2) {
                 item {
                     SettingsCard {
                         if (orderedItems.isEmpty()) {

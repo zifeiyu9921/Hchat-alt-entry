@@ -28,6 +28,14 @@ class WeChatVerifyUserApi(
     }
 
     fun verifyUser(wxid: String?, ticket: String?, scene: Int, privacy: Int): Boolean {
+        return submit(wxid, ticket, scene, privacy, "")
+    }
+
+    internal fun acceptRequest(username: String, ticket: String, scene: Int, room: String): Boolean {
+        return submit(username, ticket, scene, 0, room)
+    }
+
+    private fun submit(wxid: String?, ticket: String?, scene: Int, privacy: Int, room: String): Boolean {
         val cleanWxid = wxid?.trim().orEmpty()
         if (cleanWxid.isBlank()) {
             log("通过好友申请失败: wxid为空")
@@ -38,7 +46,7 @@ class WeChatVerifyUserApi(
             log("通过好友申请失败: verifyUserClass为空")
             return false
         }
-        val request = newRequest(clazz, cleanWxid, ticket.orEmpty(), scene, privacy) ?: return false
+        val request = newRequest(clazz, cleanWxid, ticket.orEmpty(), scene, privacy, room) ?: return false
         val sent = dispatcher?.send(request) == true
         if (!sent) log("通过好友申请失败: 发包失败 request=${request.javaClass.name}")
         return sent
@@ -49,26 +57,27 @@ class WeChatVerifyUserApi(
         wxid: String,
         ticket: String,
         scene: Int,
-        privacy: Int
+        privacy: Int,
+        room: String
     ): Any? {
         val ctors = KavaReflector.declaredConstructors(clazz)
             .filter { it.isVerifyUserCtor() }
             .sortedByDescending { it.parameterTypes.size }
-        var lastError: String? = null
         for (ctor in ctors) {
-            try {
-                val args = when (ctor.parameterTypes.size) {
-                    8 -> arrayOf<Any?>(VERIFY_OK_OPCODE, wxid, ticket, scene, "", privacy, Collections.emptyList<String>(), null)
-                    6 -> arrayOf<Any?>(VERIFY_OK_OPCODE, wxid, ticket, scene, "", privacy)
-                    4 -> arrayOf<Any?>(VERIFY_OK_OPCODE, wxid, ticket, scene)
-                    else -> continue
-                }
-                return KavaReflector.newInstance(ctor, *args)
-            } catch (e: Throwable) {
-                lastError = "${ctor.parameterTypes.size}: ${e.message}"
+            val types = ctor.parameterTypes
+            val args = when (types.size) {
+                8 -> arrayOf<Any?>(
+                    VERIFY_OK_OPCODE, wxid, ticket, scene, room, privacy, Collections.emptyList<String>(),
+                    KavaReflector.newInstance(KavaReflector.findConstructor(types[7]))
+                )
+                6 -> arrayOf<Any?>(VERIFY_OK_OPCODE, wxid, ticket, scene, room, privacy)
+                4 -> arrayOf<Any?>(VERIFY_OK_OPCODE, wxid, ticket, scene)
+                else -> continue
             }
+            KavaReflector.newInstance(ctor, *args)?.let { return it }
+            log("通过好友申请失败: 无法构造 $ctor")
         }
-        log("通过好友申请失败: 无合适构造${lastError?.let { ", last=$it" } ?: ""}")
+        if (ctors.isEmpty()) log("通过好友申请失败: 无合适构造 "+clazz.name)
         return null
     }
 

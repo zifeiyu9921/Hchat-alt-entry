@@ -336,6 +336,40 @@ public class BshClassManager {
         (as opposed to strong or Weak)
     */
     protected final transient Map<String,Class<?>> absoluteClassCache = new ConcurrentHashMap<>();
+
+    /** Host bindings belong to one interpreter and survive generated-class cache resets. */
+    private final Map<String,Class<?>> aliases = new ConcurrentHashMap<>();
+    private final Map<Class<?>,Object> staticReceivers = new ConcurrentHashMap<>();
+    private final Map<Class<?>,AnonymousFactory> anonymousFactories = new ConcurrentHashMap<>();
+
+    public interface AnonymousFactory {
+        Object create(Object[] args, This body) throws EvalError;
+    }
+
+    public void bindClassName(String name, Class<?> type) {
+        aliases.put(name, type);
+        absoluteClassCache.put(name, type);
+    }
+
+    public Class<?> boundClass(String name) {
+        return aliases.get(name);
+    }
+
+    public void bindStaticReceiver(Object receiver) {
+        staticReceivers.put(receiver.getClass(), receiver);
+    }
+
+    Object staticReceiver(Class<?> type) {
+        return type == null ? null : staticReceivers.get(type);
+    }
+
+    public void bindAnonymousFactory(Class<?> type, AnonymousFactory factory) {
+        anonymousFactories.put(type, factory);
+    }
+
+    AnonymousFactory anonymousFactory(Class<?> type) {
+        return anonymousFactories.get(type);
+    }
     /**
         Global cache for things we know are *not* classes.
         Note: these should probably be re-implemented with Soft references.
@@ -509,6 +543,7 @@ public class BshClassManager {
     protected void clearCaches() {
         absoluteNonClasses.clear();
         absoluteClassCache.clear();
+        absoluteClassCache.putAll(aliases);
         memberCache.clear();
     }
 

@@ -63,18 +63,17 @@ object QuickMarkReadRuntime {
     private val installed = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var featureContext: FeatureContext? = null
     @Volatile private var nativeMarkReadMethod: Method? = null
-    @Volatile private var nativeMarkReadStorage: Any? = null
 
     fun install(context: FeatureContext) {
         featureContext = context
         if (!installed.compareAndSet(false, true)) return
-        prepareNativeMarkRead(context, allowDexSearch = false)
+        locateNativeMarkReadMethod(context, allowDexSearch = false)
         DexInstallScheduler.schedule(
             "${QuickMarkReadFeature.ID}:native_mark_read",
             "快捷已读原生已读入口",
             stage = DexInstallScheduler.Stage.WARMUP
         ) {
-            prepareNativeMarkRead(context, allowDexSearch = true)
+            prepareNativeMarkRead(context)
         }
     }
 
@@ -346,20 +345,22 @@ object QuickMarkReadRuntime {
         return locateNativeMarkReadMethod(context, allowDexSearch = false)
     }
 
-    private fun prepareNativeMarkRead(context: FeatureContext, allowDexSearch: Boolean): Boolean {
-        val method = locateNativeMarkReadMethod(context, allowDexSearch) ?: return false
+    private fun prepareNativeMarkRead(context: FeatureContext): Boolean {
+        val method = locateNativeMarkReadMethod(context, allowDexSearch = true) ?: return false
+        val finder = context.dexFinder()
+        finder.resolveServiceManagerApi()
+        if (!finder.resolveConversationStorageGetter(method.declaringClass)) return false
         val database = WeChatApis.database() ?: return false
-        return nativeMarkReadStorage(database, method) != null
+        return database.storageObjectForMethod(method) != null
     }
 
     private fun nativeMarkReadStorage(database: WeChatDatabaseApi, method: Method): Any? {
-        nativeMarkReadStorage?.let { cached ->
-            if (method.declaringClass.isInstance(cached)) return cached
-            nativeMarkReadStorage = null
+        val storage = database.storageObjectForMethod(method)
+        if (storage == null) {
+            HLog.e("$TAG 微信 ${WeChatApis.version()?.versionName()} 获取会话存储失败: $method " +
+                "getter=${featureContext?.dexFinder()?.conversationStorageGetter}")
         }
-        return database.storageObjectForMethod(method)?.also {
-            nativeMarkReadStorage = it
-        }
+        return storage
     }
 
     private fun locateNativeMarkReadMethod(context: FeatureContext, allowDexSearch: Boolean): Method? {
@@ -378,7 +379,6 @@ object QuickMarkReadRuntime {
         if (cached != null) {
             DexMethodCache.clear(prefs, methodCacheKey, CACHE_NATIVE_MARK_READ)
             nativeMarkReadMethod = null
-            nativeMarkReadStorage = null
         }
         if (!allowDexSearch) return null
 
@@ -388,13 +388,11 @@ object QuickMarkReadRuntime {
         val method = located.singleOrNull()
         if (method != null) {
             nativeMarkReadMethod = method
-            nativeMarkReadStorage = null
             DexMethodCache.save(prefs, methodCacheKey, CACHE_NATIVE_MARK_READ, method)
             return method
         }
         DexMethodCache.clear(prefs, methodCacheKey, CACHE_NATIVE_MARK_READ)
         nativeMarkReadMethod = null
-        nativeMarkReadStorage = null
         HLog.e("$TAG 原生已读入口定位失败，候选数=${located.size}")
         return null
     }

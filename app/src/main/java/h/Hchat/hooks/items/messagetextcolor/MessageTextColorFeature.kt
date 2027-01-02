@@ -11,11 +11,11 @@ import android.text.style.ClickableSpan
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.R
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.model.WeChatMessage
+import h.Hchat.hooks.api.model.WeChatMessageTypes
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
@@ -96,11 +96,14 @@ private class MessageTextColorRenderer(
             return false
         }
         return runCatching {
-            HookRegistry.get().hook(method, object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    applyTextColor(param)
+            HookRegistry.get().intercept(method, "${MessageTextColorFeature.ID}.bind") { chain ->
+                try {
+                    chain.proceed()
+                } finally {
+                    runCatching { applyTextColor(chain) }
+                        .onFailure { HLog.e("消息文字颜色绑定后置回调失败", it) }
                 }
-            })
+            }
             adapterBindInstalled = true
             true
         }.getOrElse {
@@ -109,8 +112,8 @@ private class MessageTextColorRenderer(
         }
     }
 
-    private fun applyTextColor(param: XC_MethodHook.MethodHookParam) {
-        val args = param.args ?: return
+    private fun applyTextColor(chain: io.github.libxposed.api.XposedInterface.Chain) {
+        val args = chain.args
         if (args.size < 2) return
         val holder = args[0] ?: return
         val position = args[1] as? Int ?: return
@@ -120,7 +123,7 @@ private class MessageTextColorRenderer(
             return
         }
 
-        val adapter = param.thisObject ?: run {
+        val adapter = chain.thisObject ?: run {
             clearBinding(root)
             return
         }
@@ -145,7 +148,7 @@ private class MessageTextColorRenderer(
             }
         val body = message.bodyContent()
         val overrideMessageSpans = message.isQuote() || message.isNote() ||
-            (message.isText() && (body.contains('#') || body.contains('＃')))
+            (WeChatMessageTypes.isChatText(message.type) && (body.contains('#') || body.contains('＃')))
         val messageKey = if (msgId > 0L) {
             msgId
         } else {
@@ -237,7 +240,7 @@ private class MessageTextColorRenderer(
     }
 
     private fun originalMessageTextTarget(root: View, message: WeChatMessage): TextTarget? {
-        if (!message.isText()) return null
+        if (!WeChatMessageTypes.isChatText(message.type)) return null
         val body = message.bodyContent().takeIf { it.isNotBlank() } ?: return null
         return findOriginalMessageTextTarget(root, body)
     }
@@ -396,7 +399,7 @@ private class MessageTextColorRenderer(
     }
 
     private fun boundMessageBodyTarget(root: View, message: WeChatMessage): TextTarget? {
-        if (!message.isText() && !message.isQuote() && !message.isNote() && !message.isVoice()) {
+        if (!WeChatMessageTypes.isChatText(message.type) && !message.isQuote() && !message.isNote() && !message.isVoice()) {
             return null
         }
         val id = messageBodyViewId.takeIf { it != 0 } ?: return null
@@ -456,7 +459,7 @@ private class MessageTextColorRenderer(
     }
 
     private fun visibleMessageTextTarget(root: View, message: WeChatMessage): TextTarget? {
-        if (!message.isText()) return null
+        if (!WeChatMessageTypes.isChatText(message.type)) return null
         val matches = ArrayList<TextTarget>()
         collectVisibleMessageTextTargets(root, matches)
         return matches.sortedWith(
@@ -613,9 +616,10 @@ private class MessageTextColorRenderer(
     }
 
     private fun messageTextCandidates(message: WeChatMessage): List<TextCandidate> {
-        if (!message.isText() && !message.isQuote() && !message.isNote()) return emptyList()
+        val isText = WeChatMessageTypes.isChatText(message.type)
+        if (!isText && !message.isQuote() && !message.isNote()) return emptyList()
         val rawTexts = ArrayList<Pair<Int, String>>()
-        if (message.isText()) {
+        if (isText) {
             addRawText(rawTexts, priority = 0, value = message.bodyContent())
         }
         if (message.isQuote()) {

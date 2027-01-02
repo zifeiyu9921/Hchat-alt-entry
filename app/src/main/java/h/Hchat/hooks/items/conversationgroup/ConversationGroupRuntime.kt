@@ -1,5 +1,6 @@
 package h.Hchat.hooks.items.conversationgroup
 
+import h.Hchat.hooks.core.MethodHook
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
@@ -19,12 +20,12 @@ import android.widget.Adapter
 import android.widget.AdapterView
 import android.widget.TextView
 import android.widget.Toast
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.conversation.WeChatConversationChangeApi
 import h.Hchat.hooks.api.contact.WeChatChatroomChangeApi
 import h.Hchat.hooks.api.contact.WeChatContactChangeApi
+import h.Hchat.hooks.api.runtime.WeChatDatabaseListenerApi
 import h.Hchat.hooks.core.ConversationMenuExtensionRegistry
 import h.Hchat.hooks.core.ConversationMenuExtensionTarget
 import h.Hchat.hooks.core.FeatureContext
@@ -45,7 +46,9 @@ import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -59,7 +62,7 @@ object ConversationGroupRuntime {
     private const val CACHE_NATIVE_SET_PINNED = "conversation_set_placed_top"
     private const val CACHE_NATIVE_UNSET_PINNED = "conversation_unset_placed_top"
     private const val CACHE_NATIVE_HIDE_CONVERSATION = "hide_conversation"
-    private const val CACHE_CLICK = "main_conversation_click"
+    private const val CACHE_CLICK = "main_conversation_click_v2"
     private const val CACHE_NATIVE_GROUP_QUERY = "fold_group_conversation_query"
     private const val CACHE_NATIVE_GROUP_CLICK = "fold_group_conversation_click"
     private const val CACHE_NATIVE_GROUP_REFRESH = "fold_group_adapter_refresh"
@@ -81,7 +84,6 @@ object ConversationGroupRuntime {
     private const val NATIVE_GROUP_STATUS_ANCHOR = "enterSession %s %s"
     private const val NATIVE_HIDDEN_PARENT = "hidden_conv_parent"
     private const val CLICK_ANCHOR = "null user at position = "
-    private const val CLICK_TAG = "MicroMsg.ConversationClickListener"
     private const val NATIVE_GROUP_ACTIVITY =
         "com.tencent.mm.ui.conversation.ConvBoxServiceConversationUI"
     private const val NATIVE_GROUP_FRAGMENT =
@@ -102,12 +104,12 @@ object ConversationGroupRuntime {
     private const val CHILD_MENU_PIN_ID = 0x48434762
     private const val CHILD_MENU_BOTTOM_ID = 0x48434764
     private const val CONVERSATION_TOP_FLAG = 1L shl 62
+    private const val CHANGE_SYNC_WINDOW_MS = 250L
     private const val PARENT_FAILURE_HISTORY_MAX = 4096
     private const val PARENT_FAILURE_HISTORY_TTL_MS = 24 * 60 * 60 * 1000L
 
     private val initialized = AtomicBoolean(false)
-    private val syncScheduled = AtomicBoolean(false)
-    private val syncRequested = AtomicBoolean(false)
+    @Volatile private var pendingSync: ScheduledFuture<*>? = null
     private val hookedMethods = ConcurrentHashMap.newKeySet<Method>()
     private val menuBindings = Collections.synchronizedMap(
         WeakHashMap<MenuItem, ConversationMenuTarget>()
@@ -127,8 +129,12 @@ object ConversationGroupRuntime {
     private val shareRecentErrorLogAt = AtomicLong(0L)
     private val automaticAvatarSources = ConcurrentHashMap<String, String>()
     @Volatile private var effectiveConversationSnapshot: EffectiveConversationSnapshot? = null
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+    private val executor = ScheduledThreadPoolExecutor(1) { runnable ->
         Thread(runnable, "Hchat-ConversationGroup").apply { isDaemon = true }
+    }.apply {
+        removeOnCancelPolicy = true
+        setKeepAliveTime(15L, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
     }
     private val lifecycleLock = Any()
     private val installGeneration = AtomicLong()
@@ -137,7 +143,7 @@ object ConversationGroupRuntime {
     private val lifecycleGeneration = AtomicLong()
     @Volatile private var runtimeActive = false
     @Volatile private var preferenceListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
-    @Volatile private var conversationSubscription: WeChatConversationChangeApi.Subscription? = null
+    @Volatile private var conversationSubscription: WeChatDatabaseListenerApi.Subscription? = null
     @Volatile private var contactSubscription: WeChatContactChangeApi.Subscription? = null
     @Volatile private var chatroomSubscription: WeChatChatroomChangeApi.Subscription? = null
     @Volatile private var parentUpdateMethod: Method? = null
@@ -164,7 +170,13 @@ object ConversationGroupRuntime {
         val nativeSetPinned = locateNativeSetPinnedMethod(context) ?: return false
         val nativeUnsetPinned = locateNativeUnsetPinnedMethod(context) ?: return false
         val nativeHideConversation = locateNativeHideConversationMethod(context) ?: return false
-        val click = locateClickMethod(context) ?: return false
+        val click = locateClickMethod(context) ?: run {
+            HLog.e(
+                "$TAG 微信 ${WeChatApis.version()?.versionName()} 定位首页分组点击失败，" +
+                    "未匹配 onItemClick 或 ConversationClickHelper(Activity,View,Conversation,int,Callback)"
+            )
+            return false
+        }
         val nativeGroupQuery = locateNativeGroupQueryMethod(context) ?: return false
         val nativeGroupClick = locateNativeGroupClickMethod(context) ?: return false
         val nativeGroupRefresh = locateNativeGroupRefreshMethod(context) ?: return false
@@ -184,7 +196,7 @@ object ConversationGroupRuntime {
         }
         initializeRuntime(context)
         val generation = lifecycleGeneration.get()
-        val queryInstalled = hook(query, object : XC_MethodHook() {
+        val queryInstalled = hook(query, object : MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 if (isExpandingShareRecentQuery()) return
                 captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
@@ -203,7 +215,7 @@ object ConversationGroupRuntime {
         })
         val shareRecentAdapterInstalled = hook(
             shareRecentAdapterReset,
-            object : XC_MethodHook() {
+            object : MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     enterShareRecentQuery()
                 }
@@ -215,9 +227,11 @@ object ConversationGroupRuntime {
         )
         val shareRecentForwardQueryInstalled = hook(
             shareRecentForwardQuery,
-            object : XC_MethodHook() {
+            object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (isExpandingShareRecentQuery() || !isShareRecentQuery() ||
+                    if (isExpandingShareRecentQuery()) return
+                    captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
+                    if (!isShareRecentQuery() ||
                         !ConversationGroupStore.isEnabled(context.hostContext())
                     ) {
                         return
@@ -235,9 +249,10 @@ object ConversationGroupRuntime {
                 }
             }
         )
-        val clickInstalled = hook(click, groupClickHook())
-        val nativeGroupQueryInstalled = hook(nativeGroupQuery, object : XC_MethodHook() {
+        val clickInstalled = hook(click, groupClickHook(click))
+        val nativeGroupQueryInstalled = hook(nativeGroupQuery, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
                 val parent = nativeGroupQueryParent.get()?.takeIf(::isVirtualTalker) ?: return
                 if (param.args?.getOrNull(2) == NATIVE_GROUP_REFRESH_ANCHOR) {
                     param.args[0] = 0
@@ -258,7 +273,7 @@ object ConversationGroupRuntime {
             }
         })
         val nativeGroupClickInstalled = hook(nativeGroupClick, nativeGroupClickHook())
-        val nativeGroupRefreshInstalled = hook(nativeGroupRefresh, object : XC_MethodHook() {
+        val nativeGroupRefreshInstalled = hook(nativeGroupRefresh, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 nativeGroupQueryParent.remove()
                 nativeGroupAdapterParents[param.thisObject]
@@ -270,8 +285,9 @@ object ConversationGroupRuntime {
                 nativeGroupQueryParent.remove()
             }
         })
-        val nativeGroupMarkReadInstalled = hook(nativeGroupMarkRead, object : XC_MethodHook() {
+        val nativeGroupMarkReadInstalled = hook(nativeGroupMarkRead, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
                 if (isVirtualTalker(param.args?.getOrNull(0) as? String)) {
                     param.result = false
                 }
@@ -279,18 +295,18 @@ object ConversationGroupRuntime {
         })
         val nativeSetPinnedInstalled = hook(
             nativeSetPinned,
-            nativeGroupPinnedHook(context.hostContext(), pinned = true)
+            nativeGroupPinnedHook(context.hostContext(), parentUpdate, generation, pinned = true)
         )
         val nativeUnsetPinnedInstalled = hook(
             nativeUnsetPinned,
-            nativeGroupPinnedHook(context.hostContext(), pinned = false)
+            nativeGroupPinnedHook(context.hostContext(), parentUpdate, generation, pinned = false)
         )
         val nativeHideConversationInstalled = hook(
             nativeHideConversation,
             nativeHideConversationHook(nativeHideConversation)
         )
         val nativeGroupStatusInstalled = nativeGroupStatusNotify?.let { method ->
-            hook(method, object : XC_MethodHook() {
+            hook(method, object : MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     if (isVirtualTalker(nativeGroupPageParent.get()) &&
                         param.args?.getOrNull(0) == NATIVE_GROUP_PLACEHOLDER
@@ -304,7 +320,7 @@ object ConversationGroupRuntime {
         nativeGroupMenuMethods?.let { methods ->
             val clickInstalled = hook(
                 methods.click,
-                object : XC_MethodHook() {
+                object : MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         handleNativeGroupChildMenuClick(param)
                     }
@@ -312,7 +328,7 @@ object ConversationGroupRuntime {
             )
             val createInstalled = clickInstalled && hook(
                 methods.create,
-                object : XC_MethodHook() {
+                object : MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         appendNativeGroupChildMenu(param)
                     }
@@ -322,7 +338,7 @@ object ConversationGroupRuntime {
                 HLog.e("$TAG 微信原生分组长按菜单 Hook 安装不完整，已保留原生菜单")
             }
         }
-        val conversationMenuInstalled = hook(conversationMenu, object : XC_MethodHook() {
+        val conversationMenuInstalled = hook(conversationMenu, object : MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 addConversationGroupMenuItem(param)
             }
@@ -337,29 +353,29 @@ object ConversationGroupRuntime {
 
     @JvmStatic
     fun syncAsync(context: Context) {
+        scheduleSync(context, lifecycleGeneration.get(), 0L)
+    }
+
+    // 数据库变化按首次通知合并，持续收消息也能定期刷新。配置变化立即替换等待中的任务。
+    private fun scheduleSync(context: Context, generation: Long, delayMs: Long) {
         val appContext = context.applicationContext
-        val generation = synchronized(lifecycleLock) {
-            if (!runtimeActive) return
-            syncRequested.set(true)
-            if (!syncScheduled.compareAndSet(false, true)) return
-            lifecycleGeneration.get()
-        }
-        executor.execute {
-            try {
-                do {
-                    synchronized(lifecycleLock) {
-                        if (!isRuntimeGenerationActive(generation)) return@execute
-                        syncRequested.set(false)
-                    }
-                    runCatching { syncDatabase(appContext, generation) }
-                        .onFailure { HLog.e("$TAG 同步聊天分组失败: ${it.message}", it) }
-                } while (runtimeActive && generation == lifecycleGeneration.get() && syncRequested.get())
-            } finally {
-                syncScheduled.set(false)
-                if (runtimeActive && syncRequested.get()) {
-                    syncAsync(appContext)
-                }
+        synchronized(lifecycleLock) {
+            if (!isRuntimeGenerationActive(generation)) return
+            pendingSync?.let { pending ->
+                if (delayMs > 0L || pending.getDelay(TimeUnit.NANOSECONDS) <= 0L) return
+                pending.cancel(false)
             }
+            lateinit var task: ScheduledFuture<*>
+            task = executor.schedule({
+                synchronized(lifecycleLock) {
+                    if (pendingSync !== task || !isRuntimeGenerationActive(generation)) return@schedule
+                    // 开始读库前清空标记，执行期间到来的变化可再排一次。
+                    pendingSync = null
+                }
+                runCatching { syncDatabase(appContext, generation) }
+                    .onFailure { HLog.e("$TAG 同步聊天分组失败: ${it.message}", it) }
+            }, delayMs, TimeUnit.MILLISECONDS)
+            pendingSync = task
         }
     }
 
@@ -382,7 +398,8 @@ object ConversationGroupRuntime {
         contactSubscription = null
         chatroomSubscription = null
         initialized.set(false)
-        syncRequested.set(false)
+        pendingSync?.cancel(false)
+        pendingSync = null
         effectiveConversationSnapshot = null
         automaticAvatarSources.clear()
         synchronized(parentRestoreFailures) { parentRestoreFailures.clear() }
@@ -446,29 +463,33 @@ object ConversationGroupRuntime {
         }
         preferenceListener = listener
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        conversationSubscription = WeChatApis.conversationChanges()?.subscribe { change ->
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
-            val affectedTalkers = change?.affectedUsernames()?.toList().orEmpty()
-                .filterNot(::isVirtualTalker)
-            val hiddenNativeHome = effectiveConversationSnapshot?.hiddenHomeIds.orEmpty()
-                .any { it in ConversationGroupHomeVisibility.nativeParents }
-            val parentOnlyUpdate = change?.databaseChange?.values?.let { values ->
+        val host = context.hostContext()
+        fun shouldHandleChange(): Boolean = isRuntimeGenerationActive(generation) &&
+            pendingSync == null && ConversationGroupStore.isEnabled(host)
+
+        // 分组只用写入目标，直接读取变更参数，避免在微信写入线程逐条回查完整会话。
+        conversationSubscription = WeChatApis.databaseChanges()?.subscribe { change ->
+            if (!change?.table.equals("rconversation", ignoreCase = true) || !shouldHandleChange()) return@subscribe
+            val parentOnlyUpdate = change?.values?.let { values ->
                 values.containsKey("parentRef") && values.keySet().all {
                     it == "parentRef" || it == "username"
                 }
             } == true
-            if (!parentOnlyUpdate && affectedTalkers.isNotEmpty() &&
-                (groups.any { it.automaticGroupingEnabled } || affectedTalkers.any { talker ->
-                    talker.isNotBlank() &&
-                        ConversationGroupStore.conversationOwner(groups, talker) != null
-                } || hiddenNativeHome && affectedTalkers.any { it.startsWith("gh_") })) {
-                syncAsync(context.hostContext())
+            if (parentOnlyUpdate) return@subscribe
+            val affectedTalkers = WeChatConversationChangeApi.affectedUsernames(change).filterNot(::isVirtualTalker)
+            if (affectedTalkers.isEmpty()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
+            val hiddenNativeHome = effectiveConversationSnapshot?.hiddenHomeIds.orEmpty()
+                .any { it in ConversationGroupHomeVisibility.nativeParents }
+            if (groups.any { it.automaticGroupingEnabled } || affectedTalkers.any { talker ->
+                    talker.isNotBlank() && ConversationGroupStore.conversationOwner(groups, talker) != null
+                } || hiddenNativeHome && affectedTalkers.any { it.startsWith("gh_") }) {
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
         contactSubscription = WeChatApis.contactChanges()?.subscribe { change ->
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
+            if (!shouldHandleChange()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
             val databaseChange = change?.databaseChange
             val talker = change?.wxId().orEmpty().ifBlank {
                 databaseChange?.takeIf {
@@ -480,33 +501,43 @@ object ConversationGroupRuntime {
                 groups.any { it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED } &&
                 (talker.isBlank() || ConversationGroupStore.conversationOwner(groups, talker) != null)
             if (!isVirtualTalker(talker) && (automaticGroupingChanged || mutedUnreadChanged)) {
-                syncAsync(context.hostContext())
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
         chatroomSubscription = WeChatApis.chatroomChanges()?.subscribe {
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
+            if (!shouldHandleChange()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
             if (groups.any {
                     it.automaticGroupingEnabled ||
                         it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED
                 }) {
-                syncAsync(context.hostContext())
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
-        syncAsync(context.hostContext())
+        syncAsync(host)
     }
 
-    private fun groupClickHook(): XC_MethodHook {
-        return object : XC_MethodHook() {
+    private fun groupClickHook(method: Method): MethodHook {
+        val usesDispatcher = Modifier.isStatic(method.modifiers)
+        return object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                val adapter = param.args?.getOrNull(0) as? AdapterView<*> ?: return
-                val view = param.args?.getOrNull(1) as? View ?: return
-                val position = param.args?.getOrNull(2) as? Int ?: return
-                val item = runCatching { adapter.getItemAtPosition(position) }.getOrNull() ?: return
-                val talker = virtualTalkerFromItem(item) ?: return
-                val activity = findActivity(view.context) ?: return
-                param.result = null
+                val item: Any
+                val activity: Activity
+                if (usesDispatcher) {
+                    // Both list types pass the conversation after WeChat reconciles the row and view tag.
+                    activity = param.args[0] as? Activity ?: return
+                    item = param.args[2] ?: return
+                } else {
+                    val adapter = param.args[0] as? AdapterView<*> ?: return
+                    val view = param.args[1] as? View ?: return
+                    val position = param.args[2] as? Int ?: return
+                    item = runCatching { adapter.getItemAtPosition(position) }.getOrNull() ?: return
+                    activity = findActivity(view.context) ?: return
+                }
+                val talker = conversationTalkerFromItem(item)?.takeIf(::isVirtualTalker) ?: return
+                param.result = if (usesDispatcher) true else null
                 main.post {
+                    if (activity.isFinishing || activity.isDestroyed) return@post
                     val groupId = ConversationGroupStore.load(activity)
                         .firstOrNull { virtualTalker(it.id) == talker }
                         ?.id ?: return@post
@@ -516,9 +547,15 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun nativeGroupPinnedHook(context: Context, pinned: Boolean): XC_MethodHook {
-        return object : XC_MethodHook() {
+    private fun nativeGroupPinnedHook(
+        context: Context,
+        parentUpdate: Method,
+        generation: Long,
+        pinned: Boolean
+    ): MethodHook {
+        return object : MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context, generation)
                 if (param.result as? Boolean != true) return
                 val talker = param.args?.getOrNull(0) as? String
                 if (!isVirtualTalker(talker)) return
@@ -533,8 +570,8 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun nativeHideConversationHook(method: Method): XC_MethodHook {
-        return object : XC_MethodHook() {
+    private fun nativeHideConversationHook(method: Method): MethodHook {
+        return object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val talker = (param.args?.getOrNull(0) as? String)?.trim().orEmpty()
                 if (talker.isEmpty() || isVirtualTalker(talker)) return
@@ -558,7 +595,7 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun addConversationGroupMenuItem(param: XC_MethodHook.MethodHookParam) {
+    private fun addConversationGroupMenuItem(param: MethodHook.MethodHookParam) {
         val menu = param.args?.getOrNull(0) as? ContextMenu ?: return
         val view = param.args?.getOrNull(1) as? View ?: return
         val activity = findActivity(view.context) ?: return
@@ -591,7 +628,7 @@ object ConversationGroupRuntime {
                 candidate.returnType == Void.TYPE &&
                     candidate.declaringClass.name.startsWith("com.tencent.mm.ui.conversation.")
             } ?: return false
-        return hook(method, object : XC_MethodHook() {
+        return hook(method, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val item = param.args?.getOrNull(0) as? MenuItem ?: return
                 if (item.itemId != MENU_ITEM_ID) return
@@ -660,8 +697,8 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun nativeGroupClickHook(): XC_MethodHook {
-        return object : XC_MethodHook() {
+    private fun nativeGroupClickHook(): MethodHook {
+        return object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val fragment = nativeGroupFragmentFromListener(param.thisObject) ?: return
                 if (!isVirtualGroupFragment(fragment)) return
@@ -722,7 +759,7 @@ object ConversationGroupRuntime {
             "getStringExtra",
             String::class.java
         ) ?: return false
-        val parentExtraInstalled = hook(getStringExtra, object : XC_MethodHook() {
+        val parentExtraInstalled = hook(getStringExtra, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (param.thisObject.javaClass.name != NATIVE_GROUP_FRAGMENT ||
                     param.args?.getOrNull(0) != CONTACT_USER_EXTRA
@@ -737,14 +774,14 @@ object ConversationGroupRuntime {
                 param.result = talker
             }
         })
-        val lifecycleInstalled = hook(lifecycle, object : XC_MethodHook() {
+        val lifecycleInstalled = hook(lifecycle, object : MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 customizeNativeGroupPage(param.thisObject, context.hostContext())
             }
         })
         val lifecycleContextInstalled = listOf("onPause", "onResume").all { name ->
             val method = KavaReflector.findDeclaredMethod(fragmentClass, name) ?: return@all false
-            hook(method, object : XC_MethodHook() {
+            hook(method, object : MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     nativeGroupPageParent.remove()
                     nativeGroupTalker(param.thisObject)?.let(nativeGroupPageParent::set)
@@ -902,7 +939,7 @@ object ConversationGroupRuntime {
             callback.onItemLongClick(parent, view, position, id)
     }
 
-    private fun appendNativeGroupChildMenu(param: XC_MethodHook.MethodHookParam) {
+    private fun appendNativeGroupChildMenu(param: MethodHook.MethodHookParam) {
         val target = nativeGroupLongClickTarget.get() ?: return
         if (target.talker.isBlank() || isVirtualTalker(target.talker)) return
         val menu = param.args?.getOrNull(0) as? ContextMenu ?: return
@@ -960,7 +997,7 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun handleNativeGroupChildMenuClick(param: XC_MethodHook.MethodHookParam) {
+    private fun handleNativeGroupChildMenuClick(param: MethodHook.MethodHookParam) {
         val item = param.args?.getOrNull(0) as? MenuItem ?: return
         val binding = nativeGroupMenuBindings.remove(item) ?: return
         param.result = null
@@ -1291,7 +1328,7 @@ object ConversationGroupRuntime {
 
     private fun expandShareRecentQuery(
         method: Method,
-        param: XC_MethodHook.MethodHookParam,
+        param: MethodHook.MethodHookParam,
         parentArgumentIndex: Int,
         groupedIds: Set<String>,
         candidateListArgumentIndex: Int? = null
@@ -1474,7 +1511,10 @@ object ConversationGroupRuntime {
         return result
     }
 
-    private fun loadRecords(ids: Collection<String>): Map<String, ConversationRecord> {
+    private fun loadRecords(
+        ids: Collection<String>,
+        needsMuteState: Set<String>
+    ): Map<String, ConversationRecord> {
         if (ids.isEmpty()) return emptyMap()
         val database = WeChatApis.database() ?: throw IllegalStateException("消息数据库不可用，保留现有归属")
         val conversationApi = WeChatApis.conversations()
@@ -1488,15 +1528,12 @@ object ConversationGroupRuntime {
             ) ?: throw IllegalStateException("读取分组会话失败，保留现有归属")
             try {
                 while (cursor.moveToNext()) {
-                    val row = cursor.columnNames.mapIndexedNotNull { index, column ->
-                        cursorValue(cursor, index)?.let { column to it }
-                    }.toMap()
-                    val username = value(row, "username")
+                    val username = cursor.getString(0).orEmpty()
                     if (username.isBlank()) continue
-                    val unreadCount = intValue(row, "unReadCount").coerceAtLeast(0)
-                    val unreadMuteCount = intValue(row, "unReadMuteCount").coerceAtLeast(0)
+                    val unreadCount = cursor.getInt(1).coerceAtLeast(0)
+                    val unreadMuteCount = cursor.getInt(2).coerceAtLeast(0)
                     val totalUnreadCount = maxOf(unreadCount, unreadMuteCount)
-                    val wechatMuted = if (totalUnreadCount > 0) {
+                    val wechatMuted = if (totalUnreadCount > 0 && username in needsMuteState) {
                         runCatching { conversationApi?.getWechatDoNotDisturbState(username) }
                             .getOrNull() ?: (unreadMuteCount > 0)
                     } else {
@@ -1506,14 +1543,14 @@ object ConversationGroupRuntime {
                         username = username,
                         unreadCount = totalUnreadCount,
                         wechatMuted = wechatMuted,
-                        status = intValue(row, "status"),
-                        isSend = intValue(row, "isSend"),
-                        conversationTime = longValue(row, "conversationTime"),
-                        content = value(row, "content"),
-                        messageType = intValue(row, "msgType"),
-                        flag = longValue(row, "flag"),
-                        digest = value(row, "digest"),
-                        digestUser = value(row, "digestUser")
+                        status = cursor.getInt(3),
+                        isSend = cursor.getInt(4),
+                        conversationTime = cursor.getLong(5),
+                        content = cursor.getString(6).orEmpty(),
+                        messageType = cursor.getString(7)?.toIntOrNull() ?: 0,
+                        flag = cursor.getLong(8),
+                        digest = cursor.getString(9).orEmpty(),
+                        digestUser = cursor.getString(10).orEmpty()
                     )
                     result[record.username] = record
                 }
@@ -1692,7 +1729,12 @@ object ConversationGroupRuntime {
                 effectiveConversationIds
             )
         }
-        val records = if (enabled) loadRecords(effectiveConversationIds.values.flatten()) else emptyMap()
+        // 父分组排除免打扰时，其所有后代也要参与统计，包括自动归拢的会话。
+        val needsMuteState = groups.asSequence()
+            .filter { it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED }
+            .flatMap { descendantConversationIds(groups, it.id, effectiveConversationIds) }
+            .toHashSet()
+        val records = loadRecords(effectiveConversationIds.values.flatten(), needsMuteState)
         val activeGroups = if (enabled) {
             groups.mapNotNull { group ->
                 val state = snapshot(groups, group.id, records, effectiveConversationIds)
@@ -2005,9 +2047,7 @@ object ConversationGroupRuntime {
     ) {
         if (groups.isEmpty()) return
         val method = parentUpdateMethod ?: return
-        val receiver = conversationStorage?.takeIf(method.declaringClass::isInstance)
-            ?: database.storageObjectForMethod(method)
-            ?: return
+        val receiver = resolveConversationStorage(database, method) ?: return
         groups.groupBy { (group, _) -> group.parentId?.let(::virtualTalker).orEmpty() }
             .forEach { (parentRef, states) ->
                 states.map { (group, _) -> virtualTalker(group.id) }
@@ -2121,9 +2161,14 @@ object ConversationGroupRuntime {
     ): Boolean {
         if (talkers.isEmpty()) return true
         val method = parentUpdateMethod ?: return false
-        val receiver = conversationStorage?.takeIf(method.declaringClass::isInstance)
-            ?: database.storageObjectForMethod(method)
-        if (receiver == null) return false
+        val receiver = resolveConversationStorage(database, method)
+        if (receiver == null) {
+            HLog.e(
+                "$TAG 未找到微信会话存储实例，跳过分组归拢: count=${talkers.size} " +
+                    "parent=$parentRef method=${method.toGenericString()}"
+            )
+            return false
+        }
         return runCatching {
             val usernames = talkers.toTypedArray()
             if (method.parameterTypes.size == 2) {
@@ -2146,6 +2191,22 @@ object ConversationGroupRuntime {
         }.onFailure {
             HLog.e("$TAG 调用微信原生会话归拢失败: count=${talkers.size} ${it.message}", it)
         }.getOrDefault(false)
+    }
+
+    private fun resolveConversationStorage(
+        database: h.Hchat.hooks.api.runtime.WeChatDatabaseApi,
+        method: Method
+    ): Any? {
+        conversationStorage?.takeIf(method.declaringClass::isInstance)?.let { return it }
+        val resolved = database.storageObjectForMethod(method)
+            ?.takeIf(method.declaringClass::isInstance)
+            ?: return null
+        synchronized(lifecycleLock) {
+            if (runtimeActive && conversationStorage == null) {
+                conversationStorage = resolved
+            }
+        }
+        return resolved
     }
 
     private fun captureConversationStorage(candidate: Any?, method: Method, context: Context, generation: Long) {
@@ -2309,16 +2370,16 @@ object ConversationGroupRuntime {
     }
 
     private fun locateClickMethod(context: FeatureContext): Method? {
-        return loadCached(context, CACHE_CLICK, ::isClickMethod) ?: locateAndCache(
+        return loadCached(context, CACHE_CLICK, ::isMainClickMethod) ?: locateAndCache(
             context,
             CACHE_CLICK,
             FindMethod().apply {
                 matcher(MethodMatcher().apply {
-                    declaredClass("com.tencent.mm.ui.conversation.", StringMatchType.Contains, false)
-                    usingStrings(listOf(CLICK_TAG, CLICK_ANCHOR))
+                    declaredClass("com.tencent.mm.ui.conversation.", StringMatchType.StartsWith, false)
+                    usingEqStrings(CLICK_ANCHOR, NATIVE_GROUP_ACTIVITY, CONTACT_USER_EXTRA)
                 })
             },
-            ::isClickMethod
+            ::isMainClickMethod
         )
     }
 
@@ -2662,6 +2723,18 @@ object ConversationGroupRuntime {
             types[0] == String::class.java && types[1] == Integer.TYPE
     }
 
+    private fun isMainClickMethod(method: Method): Boolean {
+        if (!Modifier.isStatic(method.modifiers)) {
+            return method.name == "onItemClick" && isClickMethod(method)
+        }
+        val types = method.parameterTypes
+        return !Modifier.isAbstract(method.modifiers) && method.returnType == java.lang.Boolean.TYPE &&
+            types.size == 5 && types[0] == Activity::class.java && types[1] == View::class.java &&
+            types[2].name.startsWith("com.tencent.mm.storage.") && types[3] == Integer.TYPE &&
+            types[4].name.startsWith("com.tencent.mm.ui.conversation.") &&
+            KavaReflector.findFieldRecursive(types[2], "field_username")?.type == String::class.java
+    }
+
     private fun isClickMethod(method: Method): Boolean {
         return itemClickSignature(method) && method.returnType == Void.TYPE
     }
@@ -2674,7 +2747,7 @@ object ConversationGroupRuntime {
             types[3] == java.lang.Long.TYPE
     }
 
-    private fun hook(method: Method, callback: XC_MethodHook): Boolean {
+    private fun hook(method: Method, callback: MethodHook): Boolean {
         if (!hookedMethods.add(method)) return true
         return runCatching {
             HookRegistry.get().hook(method, callback)
@@ -2684,22 +2757,6 @@ object ConversationGroupRuntime {
             HLog.e("$TAG Hook 安装失败: ${method.toGenericString()} ${it.message}", it)
             false
         }
-    }
-
-    private fun virtualTalkerFromItem(item: Any): String? {
-        val direct = conversationTalkerFromItem(item)?.takeIf(::isVirtualTalker)
-        if (direct != null) return direct
-        var current: Class<*>? = item.javaClass
-        while (current != null && current != Any::class.java) {
-            KavaReflector.declaredFields(current).forEach { field ->
-                if (field.type == String::class.java) {
-                    val value = KavaReflector.readField(field, item) as? String
-                    if (isVirtualTalker(value)) return value
-                }
-            }
-            current = current.superclass
-        }
-        return null
     }
 
     private fun conversationTalkerFromItem(item: Any): String? {
@@ -2737,12 +2794,6 @@ object ConversationGroupRuntime {
     }
 
     private fun value(row: Map<String, Any>, key: String): String = row[key]?.toString().orEmpty()
-
-    private fun intValue(row: Map<String, Any>, key: String): Int =
-        (row[key] as? Number)?.toInt() ?: value(row, key).toIntOrNull() ?: 0
-
-    private fun longValue(row: Map<String, Any>, key: String): Long =
-        (row[key] as? Number)?.toLong() ?: value(row, key).toLongOrNull() ?: 0L
 
     private class ConversationMenuTarget(activity: Activity, val talker: String) {
         val activity = WeakReference(activity)

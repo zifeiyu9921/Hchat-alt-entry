@@ -69,6 +69,11 @@ public final class WeChatConversationChangeApi {
         }
     }
 
+    /** 仅从写入参数提取受影响的会话，供无需会话详情的数据库监听使用。 */
+    public static String[] affectedUsernames(DatabaseChange change) {
+        return new ConversationChange(change, null).affectedUsernames();
+    }
+
     public final class Subscription {
         private final Listener listener;
         private volatile boolean active = true;

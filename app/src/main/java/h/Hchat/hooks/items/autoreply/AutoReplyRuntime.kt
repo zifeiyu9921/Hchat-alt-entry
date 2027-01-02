@@ -3,15 +3,18 @@ package h.Hchat.hooks.items.autoreply
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
+import h.Hchat.hooks.api.contact.WeChatAccountApi
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
+import h.Hchat.hooks.api.model.WeChatMessage
+import h.Hchat.hooks.items.script.ScriptNewFriendHook
 import h.Hchat.hooks.items.script.ScriptPluginRuntime
 import h.Hchat.utils.HLog
 import me.yun.silk.AacCodec
@@ -38,6 +41,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,11 +53,14 @@ import kotlin.random.Random
 object AutoReplyRuntime {
     private const val TAG = "[Hchat:AutoReply]"
     private const val AT_ALL_WXID = "notify@all"
+    private const val FRIEND_SYNC_TIMEOUT_MS = 15_000L
+    private const val FRIEND_SYNC_INTERVAL_MS = 500L
     private const val XIAOZHI_INPUT_SAMPLE_RATE = 16000
     private const val XIAOZHI_INPUT_CHANNELS = 1
     private const val XIAOZHI_INPUT_FRAME_DURATION_MS = 60
     private const val XIAOZHI_WAKE_TEXT_MAX_LENGTH = 10
-    private const val XIAOZHI_VOICE_STOP_GRACE_MS = 800L
+    private const val XIAOZHI_REPLY_TIMEOUT_MS = 60_000L
+    private const val XIAOZHI_TTS_STOP_GRACE_MS = 800L
     private const val XIAOZHI_SOCKET_IDLE_MS = 90_000L
     private const val XIAOZHI_OPUS_PCM_SAMPLE_RATE = 48000
     private const val XIAOZHI_SILK_SAMPLE_RATE = 24000
@@ -66,6 +73,8 @@ object AutoReplyRuntime {
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
+    private val manualAccepts = LinkedHashMap<Triple<String, String, String>, Long>()
+    private val pendingLabelCreations = ConcurrentHashMap<Pair<String, String>, Long>()
     private val replyCounts = ConcurrentHashMap<String, Int>()
     private val lastReplyTimes = ConcurrentHashMap<String, Long>()
     private val aiHistories = ConcurrentHashMap<String, MutableList<AiMessage>>()
@@ -130,6 +139,7 @@ object AutoReplyRuntime {
      */
     fun releaseTransientState() {
         workGeneration.incrementAndGet()
+        synchronized(manualAccepts) { manualAccepts.clear() }
         clearAllAiHistories()
         replyCounts.clear()
         lastReplyTimes.clear()
@@ -265,6 +275,7 @@ object AutoReplyRuntime {
         val talker = message.talker.ifBlank { message.getTalker() }
         if (account.isBlank() || talker.isBlank() || settings.shouldExcludeTalker(talker)) return
         val generation = workGeneration.get()
+        val outgoingGeneration = FriendFlow.OUTGOING.generation.get()
         executor.execute {
             runCatching {
                 workGuard.withCondition({
@@ -272,57 +283,212 @@ object AutoReplyRuntime {
                         settings.shouldHandleMessages() && !settings.shouldExcludeTalker(talker)
                 }) {
                     if (!workGuard.isCurrent()) return@withCondition
-                    handleFriendAccepted(context, settings, message)
+                    handleFriendAccepted(context, settings, message, outgoingGeneration)
                     if (settings.isEnabled() && workGuard.isCurrent()) handleAutoReply(context, settings, message)
                 }
             }.onFailure { HLog.e("$TAG 处理消息失败: ${it.javaClass.simpleName}", it) }
         }
     }
 
-    fun handleNewFriend(context: Context, wxid: String, ticket: String, scene: Int) {
+    fun handleNewFriend(context: Context, event: ScriptNewFriendHook.NewFriendEvent) {
         val settings = AutoReplySettings(context)
-        if (!settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE, false)) return
+        val requestGeneration = FriendFlow.INCOMING.generation.get()
+        if (settings.friendRequestMode() != FriendActionMode.AUTO) return
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        val wxid = event.wxid
+        if (wxid == account || wxid.isBlank() || event.ticket.isBlank()) return
+        val generation = workGeneration.get()
+        fun current() = generation == workGeneration.get() &&
+            requestGeneration == FriendFlow.INCOMING.generation.get() &&
+            settings.friendRequestMode() == FriendActionMode.AUTO &&
+            isFriendAccountCurrent(account)
         executor.execute {
             runCatching {
-                val verifyWxid = h.Hchat.hooks.items.script.ScriptNewFriendHook.resolveVerifyUsername(wxid, ticket, scene)
-                WeChatApis.contact().verifyUser()?.verifyUser(verifyWxid, ticket, scene)
-                modifyLabelIfNeeded(
-                    wxid,
-                    settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_TAG_ENABLE, false),
-                    settings.getString(AutoReplySettings.KEY_AUTO_ACCEPT_TAG_NAME, "")
-                )
-                applyFriendLabels(settings, wxid, autoAcceptAutomationKeys)
-                applyFriendRemark(settings, wxid, autoAcceptAutomationKeys)
-                val delay = settings.getLong(AutoReplySettings.KEY_AUTO_ACCEPT_DELAY_MS, 2000L).coerceAtLeast(0L)
-                executeSteps(context, wxid, settings.autoAcceptSteps(), MessageContext(talker = wxid, sender = wxid), delay)
-            }.onFailure {
-                HLog.e("$TAG 好友申请处理失败: ${it.message}", it)
+                if (!current()) return@runCatching
+                val verify = WeChatApis.contact().verifyUser() ?: return@runCatching
+                // 8.0.81 的原生同意页使用 Contact_User 和 room_name 构造验证请求。
+                val username = if (WeChatApis.version()?.versionName() == "8.0.81") wxid else event.verifyUsername
+                if (!verify.acceptRequest(username, event.ticket, event.scene, event.room) || !current()) {
+                    return@runCatching
+                }
+                processAcceptedFriend(context, settings, FriendFlow.INCOMING,
+                    MessageContext(talker = wxid, sender = wxid), ::current)
+            }.onFailure { HLog.e("$TAG 好友申请处理失败", it) }
+        }
+    }
+
+    internal fun handleManualFriendAccepted(context: Context, wxid: String, ticket: String) {
+        val settings = AutoReplySettings(context)
+        val requestGeneration = FriendFlow.INCOMING.generation.get()
+        if (settings.friendRequestMode() != FriendActionMode.MANUAL) return
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        if (wxid.isBlank() || wxid == account || ticket.isBlank()) return
+        val generation = workGeneration.get()
+        fun current() = generation == workGeneration.get() &&
+            requestGeneration == FriendFlow.INCOMING.generation.get() &&
+            settings.friendRequestMode() == FriendActionMode.MANUAL &&
+            isFriendAccountCurrent(account)
+        executor.execute {
+            runCatching {
+                if (!current()) return@runCatching
+                val now = SystemClock.elapsedRealtime()
+                val key = Triple(account, wxid, ticket)
+                synchronized(manualAccepts) {
+                    manualAccepts.values.removeAll { now - it >= 120_000L }
+                    if (manualAccepts.containsKey(key)) return@runCatching
+                    if (manualAccepts.size >= 128) manualAccepts.remove(manualAccepts.keys.first())
+                    manualAccepts[key] = now
+                }
+                processAcceptedFriend(context, settings, FriendFlow.INCOMING,
+                    MessageContext(talker = wxid, sender = wxid), ::current)
+            }.onFailure { HLog.e("$TAG 手动通过好友后续处理失败", it) }
+        }
+    }
+
+    private fun isFriendAccountCurrent(account: String): Boolean {
+        val api = WeChatApis.contact().account() ?: return false
+        if (api.selfWxId() != account) return false
+        // 弹窗在主线程只检查缓存。后台提交前再核对当前数据库里的账号。
+        return Looper.myLooper() == Looper.getMainLooper() ||
+            api.getSelfProfileField(WeChatAccountApi.FIELD_WXID) == account
+    }
+
+    private fun processAcceptedFriend(
+        context: Context,
+        settings: AutoReplySettings,
+        flow: FriendFlow,
+        message: MessageContext,
+        current: () -> Boolean
+    ) {
+        val wxid = message.talker
+        val welcomeGeneration = flow.welcomeGeneration.get()
+        val labelGeneration = flow.labelGeneration.get()
+        val welcomeMode = settings.friendWelcomeMode(flow)
+        val labelMode = settings.friendLabelMode(flow)
+        fun isFriendReady() = WeChatApis.contact().contacts()?.isFriendContactReady(wxid) == true
+        fun canSendWelcome() = welcomeGeneration == flow.welcomeGeneration.get() &&
+            settings.friendWelcomeMode(flow) == welcomeMode && current()
+        fun canChangeLabels() = labelGeneration == flow.labelGeneration.get() &&
+            settings.friendLabelMode(flow) == labelMode && current()
+
+        // 同意请求入队后，微信稍后才会更新联系人关系。
+        awaitFriendSync("好友入库", current, ::isFriendReady) {
+            runCatching { applyFriendRemark(settings, wxid, flow, current) }
+                .onFailure { HLog.e("$TAG 好友备注处理失败", it) }
+            if (welcomeMode != FriendActionMode.OFF) {
+                scheduleFriendTask(settings.getLong(flow.delayMs, 2000L)) {
+                    if (!canSendWelcome() || !isFriendReady()) return@scheduleFriendTask
+                    val steps = if (flow == FriendFlow.INCOMING) settings.autoAcceptSteps() else settings.greetAcceptedSteps()
+                    fun sendWelcome() = executeSteps(context, wxid, steps, message, stillEnabled = ::canSendWelcome)
+                    if (welcomeMode == FriendActionMode.AUTO) {
+                        sendWelcome()
+                        return@scheduleFriendTask
+                    }
+                    val preview = welcomePreview(steps, message)
+                    FriendActionPrompt.show("发送欢迎语", friendPromptName(wxid), listOf(preview), emptySet(), ::canSendWelcome) {
+                        scheduleFriendTask(0L) { if (canSendWelcome() && isFriendReady()) sendWelcome() }
+                    }
+                }
+            }
+            if (labelMode == FriendActionMode.OFF || !canChangeLabels()) return@awaitFriendSync
+            runCatching {
+                if (labelMode == FriendActionMode.AUTO) {
+                    applyFriendLabels(wxid, configuredFriendLabels(settings, flow), configuredLegacyLabel(settings, flow),
+                        ::canChangeLabels)
+                } else {
+                    promptFriendLabels(settings, wxid, flow, ::canChangeLabels)
+                }
+            }.onFailure { HLog.e("$TAG 好友标签处理失败", it) }
+        }
+    }
+
+    private fun welcomePreview(steps: List<AutoReplyStep>, message: MessageContext): String {
+        val first = steps.firstOrNull()
+        if (first == null || first.mode != AutoReplySettings.REPLY_TEXT) return "发送已配置的欢迎语（共 ${steps.size} 步）"
+        val content = format(first.content, message).trim()
+        val preview = if (content.length > 60) content.take(60) + "…" else content
+        return if (steps.size == 1) "发送「$preview」" else "发送「$preview」等 ${steps.size} 步欢迎语"
+    }
+
+    private fun friendPromptName(wxid: String): String {
+        val name = WeChatApis.contact().contacts()?.getDisplayName(wxid).orEmpty()
+        return if (name.isBlank() || name == wxid) wxid else "$name（$wxid）"
+    }
+
+    private fun promptFriendLabels(
+        settings: AutoReplySettings,
+        wxid: String,
+        flow: FriendFlow,
+        current: () -> Boolean
+    ) {
+        val contacts = WeChatApis.contact().contacts() ?: return
+        val suggested = suggestedFriendLabels(settings, flow)
+        var choices = emptyList<String>()
+        awaitFriendSync("读取好友标签", current, ready = {
+            val synced = contacts.getSyncedContactLabels() ?: return@awaitFriendSync false
+            choices = (suggested + synced.map { it.labelName }.filter { it.isNotBlank() }.sorted()).toList()
+            true
+        }) {
+            if (choices.isEmpty() || !contacts.isFriendContactReady(wxid)) return@awaitFriendSync
+            FriendActionPrompt.show("添加好友标签", friendPromptName(wxid), choices, emptySet(), current) { selected ->
+                val names = selected.mapNotNull(choices::getOrNull).toSet()
+                scheduleFriendTask(0L) {
+                    // 已删除的已有标签不重建，只允许创建用户勾选的日期和“新加好友”标签。
+                    applyFriendLabels(wxid, names, "", current, createMissing = suggested)
+                }
             }
         }
+    }
+
+    private fun scheduleFriendTask(delayMs: Long, action: () -> Unit) {
+        scheduler.schedule({
+            executor.execute {
+                runCatching(action).onFailure { HLog.e("$TAG 好友后续处理失败", it) }
+            }
+        }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+    }
+
+    // 定时器只负责重新投递，等待微信同步时让出自动回复的串行线程。
+    private fun awaitFriendSync(
+        stage: String,
+        current: () -> Boolean,
+        ready: () -> Boolean,
+        onReady: () -> Unit
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + FRIEND_SYNC_TIMEOUT_MS
+        fun check() {
+            if (!current()) return
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                HLog.e("$TAG 等待${stage}超时")
+            } else if (ready()) {
+                if (current()) onReady()
+            } else {
+                scheduleFriendTask(minOf(remaining, FRIEND_SYNC_INTERVAL_MS), ::check)
+            }
+        }
+        check()
     }
 
     private fun handleFriendAccepted(
         context: Context,
         settings: AutoReplySettings,
-        message: WeChatMessageObserveApi.ObservedMessage
+        message: WeChatMessageObserveApi.ObservedMessage,
+        outgoingGeneration: Long
     ) {
-        if (!settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_ENABLE, false)) return
+        if (!settings.isFriendFlowEnabled(FriendFlow.OUTGOING)) return
         val talker = message.talker.ifBlank { message.getTalker() }
         val content = plainContent(message).trim()
         if (talker.isBlank() || message.group || talker.endsWith("@chatroom")) return
         if (content != AutoReplySettings.FRIEND_ACCEPTED_KEYWORD) return
-        modifyLabelIfNeeded(
-            talker,
-            settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_TAG_ENABLE, false),
-            settings.getString(AutoReplySettings.KEY_GREET_ACCEPTED_TAG_NAME, "")
-        )
-        applyFriendLabels(settings, talker, greetAcceptedAutomationKeys)
-        applyFriendRemark(settings, talker, greetAcceptedAutomationKeys)
-        val delay = settings.getLong(AutoReplySettings.KEY_GREET_ACCEPTED_DELAY_MS, 2000L).coerceAtLeast(0L)
-        executeSteps(context, talker, settings.greetAcceptedSteps(), MessageContext(
+        val active = workGuard.capture()
+        val greeting = MessageContext(
             talker = talker, sender = talker, content = content,
             msgId = message.getMsgId(), msgSvrId = message.message?.msgSvrId ?: 0L
-        ), delay, stillEnabled = { settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_ENABLE, false) })
+        )
+        fun current() = outgoingGeneration == FriendFlow.OUTGOING.generation.get() && active() &&
+            settings.isFriendFlowEnabled(FriendFlow.OUTGOING) && isFriendAccountCurrent(greeting.account)
+        processAcceptedFriend(context, settings, FriendFlow.OUTGOING, greeting, ::current)
     }
 
     private fun handleAutoReply(
@@ -347,6 +513,7 @@ object AutoReplyRuntime {
             content = content,
             msgId = message.getMsgId(),
             msgSvrId = message.message?.msgSvrId ?: 0L,
+            sourceMessage = message.message,
             group = group,
             atMe = isAtMeMessage(message),
             atAll = isAtAllMessage(message),
@@ -415,11 +582,7 @@ object AutoReplyRuntime {
                     var sent = false
                     parts.forEachIndexed { index, text ->
                         if (!workGuard.isCurrent()) return@forEachIndexed
-                        val currentSent = if (replyAsQuote && !text.contains("[AtWx=")) {
-                            submitReply { sendObservedQuote(target, message, text) }
-                        } else {
-                            sendText(target, text)
-                        }
+                        val currentSent = sendText(target, text, message.takeIf { replyAsQuote })
                         sent = currentSent || sent
                         if (index < parts.lastIndex) sleep(300L)
                     }
@@ -492,7 +655,7 @@ object AutoReplyRuntime {
         }
         return contextEpoch.ifCurrent(cycle, false, { WeChatApis.contact().account()?.selfWxId() == account }) {
             submitReply {
-                if (replyAsQuote) sendObservedQuote(target, message, answer) else sendText(target, answer)
+                sendText(target, answer, message.takeIf { replyAsQuote })
             }
         }
     }
@@ -510,44 +673,16 @@ object AutoReplyRuntime {
         fun current() = workGuard.isCurrent() && xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         val question = aiQuestion(message)
         if (question.isBlank()) return false
-        val reply = requestXiaozhiReply(context, target, question, cycle = cycle, account = account)
-        val answer = reply.text
-        if (!reply.mergeVoiceSegments && reply.voiceSegments.isNotEmpty()) {
-            val media = WeChatApis.media()
-            var sentAny = false
-            try {
-                reply.voiceSegments.forEachIndexed { index, segment ->
-                    val path = segment.file.absolutePath
-                    if (isXiaozhiVoiceSendable(path) || path.endsWith(".silk", ignoreCase = true)) {
-                        val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-                            submitReply { media?.sendVoice(target, path, segment.durationMs.coerceAtLeast(1000)) == true }
-                        }
-                        if (sent) sentAny = true
-                        if (index < reply.voiceSegments.lastIndex) sleep(300L)
-                    }
+        var sentAny = false
+        requestXiaozhiReply(context, target, question, cycle, account) { sentence ->
+            val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
+                submitReply {
+                    sendText(target, sentence, message.takeIf { replyAsQuote })
                 }
-            } finally {
-                reply.voiceSegments.forEach { segment -> runCatching { segment.file.delete() } }
             }
-            if (sentAny) return true
+            if (sent) sentAny = true
         }
-        if (reply.voicePath.isNotBlank()) {
-            if (isXiaozhiVoiceSendable(reply.voicePath) || reply.voicePath.endsWith(".silk", ignoreCase = true)) {
-                val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-                    submitReply { WeChatApis.media()?.sendVoice(target, reply.voicePath, reply.durationMs.coerceAtLeast(1000)) == true }
-                }
-                runCatching { File(reply.voicePath).delete() }
-                if (sent) return true
-            }
-        }
-        if (answer.isBlank()) {
-            return false
-        }
-        return xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-            submitReply {
-                if (replyAsQuote) sendObservedQuote(target, message, answer) else sendText(target, answer)
-            }
-        }
+        return sentAny
     }
 
     private fun sendXiaozhiVoiceReply(
@@ -562,7 +697,7 @@ object AutoReplyRuntime {
         fun current() = workGuard.isCurrent() && xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         val question = aiQuestion(message)
         if (question.isBlank()) return false
-        val reply = requestXiaozhiReply(context, target, question, forceVoice = true, cycle = cycle, account = account)
+        val reply = requestXiaozhiReply(context, target, question, cycle, account, onSentence = null)
         val voiceSegments = reply.voiceSegments.ifEmpty {
             if (reply.voicePath.isNotBlank()) {
                 listOf(XiaozhiVoiceSegment(File(reply.voicePath), reply.durationMs.coerceAtLeast(1000)))
@@ -592,21 +727,6 @@ object AutoReplyRuntime {
 
     private fun aiQuestion(message: MessageContext): String =
         message.content.replace(Regex("""@[^\s]+\s+"""), "").trim()
-
-    private fun isXiaozhiVoiceSendable(path: String): Boolean {
-        val file = File(path)
-        if (!file.isFile || file.length() < 512L) return false
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            !duration.isNullOrBlank() && (duration.toLongOrNull() ?: 0L) > 0L
-        } catch (_: Throwable) {
-            false
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }
 
     private fun requestAi(account: String, talker: String, config: AutoReplyAiConfig, question: String, msgId: Long, msgSvrId: Long, cycle: String): String {
         if (account.isBlank()) return ""
@@ -652,14 +772,14 @@ object AutoReplyRuntime {
         context: Context,
         talker: String,
         question: String,
-        forceVoice: Boolean = false,
         cycle: String,
-        account: String
+        account: String,
+        onSentence: ((String) -> Unit)?
     ): XiaozhiReply {
         fun current() = xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         if (!current()) return XiaozhiReply()
         val config = AutoReplySettings(context).xiaozhiConfig()
-        val collectVoice = forceVoice
+        val collectVoice = onSentence == null
         val serveUrl = config.serveUrl.trim()
         if (serveUrl.isBlank()) {
             showToast(context, "请先配置小智 WebSocket 地址")
@@ -680,27 +800,19 @@ object AutoReplyRuntime {
         } else {
             null
         }
-        val answerRef = AtomicReference("")
-        val answerBuilder = StringBuilder()
+        // WebSocket 只入队，微信发送由当前自动回复工作线程串行处理。空串标识本轮结束。
+        val sentences = LinkedBlockingQueue<String>()
         val audioFrames = mutableListOf<ByteArray>()
         val audioSegments = mutableListOf<List<ByteArray>>()
-        val latch = CountDownLatch(1)
         val socketSessionRef = AtomicReference<XiaozhiSocketSession?>()
         val finished = AtomicBoolean(false)
         val receivingAudio = AtomicBoolean(false)
         val ttsStarted = AtomicBoolean(false)
         val fallbackRef = AtomicReference<ScheduledFuture<*>?>()
-        val voiceStopRef = AtomicReference<ScheduledFuture<*>?>()
-        val requestRef = AtomicReference<XiaozhiSocketRequest?>()
-        val textCompletedEarly = AtomicBoolean(false)
+        val stopRef = AtomicReference<ScheduledFuture<*>?>()
         var sampleRate = 24000
         var channels = 1
         var frameDurationMs = 60
-        fun audioBytes(): Long {
-            val current = synchronized(audioFrames) { audioFrames.sumOf { it.size.toLong() } }
-            val segments = synchronized(audioSegments) { audioSegments.flatten().sumOf { it.size.toLong() } }
-            return current + segments
-        }
         fun appendAudio(bytes: ByteArray) {
             if (!collectVoice || bytes.isEmpty()) return
             synchronized(audioFrames) {
@@ -721,22 +833,16 @@ object AutoReplyRuntime {
             flushAudioSegment()
             return synchronized(audioSegments) { audioSegments.toList() }
         }
-        fun finish(closeSocket: Boolean = false, completeSocket: Boolean = true) {
-            if (finished.compareAndSet(false, true)) {
-                fallbackRef.getAndSet(null)?.cancel(false)
-                voiceStopRef.getAndSet(null)?.cancel(false)
-                latch.countDown()
-                val request = requestRef.get()
-                if (closeSocket) {
-                    socketSessionRef.get()?.close("reply failed")
-                } else if (completeSocket && request != null) {
-                    socketSessionRef.get()?.complete(request)
-                } else {
-                    socketSessionRef.get()?.touch()
-                }
+        fun finish(closeSocket: Boolean = false) {
+            if (!finished.compareAndSet(false, true)) return
+            fallbackRef.getAndSet(null)?.cancel(false)
+            stopRef.getAndSet(null)?.cancel(false)
+            try {
+                if (closeSocket) socketSessionRef.get()?.close("reply failed")
+            } finally {
+                sentences.offer("")
             }
         }
-        lateinit var socketRequest: XiaozhiSocketRequest
         fun applyAudioParams(audio: JSONObject?) {
             audio?.let {
                 sampleRate = it.optInt("sample_rate", sampleRate).coerceAtLeast(8000)
@@ -744,7 +850,7 @@ object AutoReplyRuntime {
                 frameDurationMs = it.optInt("frame_duration", frameDurationMs).coerceAtLeast(20)
             }
         }
-        socketRequest = XiaozhiSocketRequest(
+        val socketRequest = XiaozhiSocketRequest(
             onReady = ready@ { webSocket, audio ->
                 if (!current()) return@ready
                 mcpBridgeForRequest?.touch()
@@ -781,54 +887,29 @@ object AutoReplyRuntime {
                             }
                         }
                         "tts" -> {
+                            if (finished.get()) return@text
                             val state = obj.optString("state")
+                            if (state == "start" || state == "sentence_start") {
+                                ttsStarted.set(true)
+                                fallbackRef.getAndSet(null)?.cancel(false)
+                                stopRef.getAndSet(null)?.cancel(false)
+                            }
                             when (state) {
-                                "start" -> {
-                                    ttsStarted.set(true)
-                                    fallbackRef.getAndSet(null)?.cancel(false)
-                                    voiceStopRef.getAndSet(null)?.cancel(false)
-                                    receivingAudio.set(true)
-                                }
+                                "start" -> receivingAudio.set(true)
                                 "sentence_start" -> {
-                                    ttsStarted.set(true)
-                                    fallbackRef.getAndSet(null)?.cancel(false)
-                                    voiceStopRef.getAndSet(null)?.cancel(false)
                                     flushAudioSegment()
-                                    obj.optString("text").cleanAiText().takeIf { it.isNotBlank() }?.let {
-                                        synchronized(answerBuilder) {
-                                            if (answerBuilder.isNotEmpty()) answerBuilder.append('\n')
-                                            answerBuilder.append(it)
-                                            answerRef.set(answerBuilder.toString())
-                                        }
-                                        if (!collectVoice) {
-                                            textCompletedEarly.set(true)
-                                            finish(completeSocket = false)
-                                            scheduler.schedule({
-                                                if (textCompletedEarly.get()) {
-                                                    socketSessionRef.get()?.complete(socketRequest)
-                                                }
-                                            }, 10, TimeUnit.SECONDS)
-                                        }
-                                    }
+                                    val sentence = obj.optString("text").cleanAiText()
+                                    if (sentence.isNotBlank()) sentences.offer(sentence)
                                 }
-                                "sentence_end" -> {
-                                    flushAudioSegment()
-                                }
+                                "sentence_end" -> flushAudioSegment()
                                 "stop" -> {
                                     receivingAudio.set(false)
                                     flushAudioSegment()
-                                    if (collectVoice) {
-                                        voiceStopRef.getAndSet(null)?.cancel(false)
-                                        voiceStopRef.set(scheduler.schedule({
-                                            finish()
-                                        }, XIAOZHI_VOICE_STOP_GRACE_MS, TimeUnit.MILLISECONDS))
-                                    } else {
-                                        if (textCompletedEarly.get() && finished.get()) {
-                                            socketSessionRef.get()?.complete(socketRequest)
-                                        } else {
-                                            finish()
-                                        }
-                                    }
+                                    // 一轮回答可能包含多段 TTS，下一段开始时取消本次收尾。
+                                    stopRef.getAndSet(null)?.cancel(false)
+                                    stopRef.set(scheduler.schedule({
+                                        finish()
+                                    }, XIAOZHI_TTS_STOP_GRACE_MS, TimeUnit.MILLISECONDS))
                                 }
                             }
                         }
@@ -837,7 +918,7 @@ object AutoReplyRuntime {
             },
             onBytes = { bytes ->
                 mcpBridgeForRequest?.touch()
-                if (receivingAudio.get()) appendAudio(bytes.toByteArray())
+                if (collectVoice && receivingAudio.get()) appendAudio(bytes.toByteArray())
             },
             onFailure = { t, response ->
                 val responseText = response?.let { " code=${it.code} msg=${it.message}" }.orEmpty()
@@ -851,7 +932,6 @@ object AutoReplyRuntime {
                 finish()
             }
         )
-        requestRef.set(socketRequest)
         return runCatching {
             val socketSession = xiaozhiContext.ifCurrent(cycle, null as XiaozhiSocketSession?, { current() }) {
                 xiaozhiSocketSession(context, sessionKey, serveUrl, config, mcpEnabledForRequest).also {
@@ -859,10 +939,25 @@ object AutoReplyRuntime {
                     it.submit(socketRequest)
                 }
             } ?: return@runCatching XiaozhiReply()
-            if (!latch.await(60, TimeUnit.SECONDS)) {
-                finish(closeSocket = true)
-            }
-            if (!textCompletedEarly.get()) {
+            val voiceTranscript = StringBuilder()
+            val voiceDeadline = SystemClock.elapsedRealtime() + XIAOZHI_REPLY_TIMEOUT_MS
+            try {
+                while (true) {
+                    val timeout = if (collectVoice) voiceDeadline - SystemClock.elapsedRealtime() else XIAOZHI_REPLY_TIMEOUT_MS
+                    val sentence = sentences.poll(timeout, TimeUnit.MILLISECONDS)
+                    if (sentence == null) {
+                        finish(closeSocket = true)
+                        break
+                    }
+                    if (sentence.isEmpty()) break
+                    if (onSentence != null) {
+                        onSentence(sentence)
+                    } else {
+                        if (voiceTranscript.isNotEmpty()) voiceTranscript.append('\n')
+                        voiceTranscript.append(sentence)
+                    }
+                }
+            } finally {
                 socketSession.complete(socketRequest)
             }
             if (!current()) return@runCatching XiaozhiReply()
@@ -894,13 +989,10 @@ object AutoReplyRuntime {
                 maybeFallbackKugouTool(config, talker, question, requestStartAt)
             }
             XiaozhiReply(
-                text = answerRef.get(),
+                text = voiceTranscript.toString(),
                 voicePath = file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath.orEmpty(),
-                voiceBytes = file?.length() ?: audioBytes(),
                 durationMs = durationMs,
-                voiceSegments = if (segmentConvertFailed || finalMergeVoiceSegments) emptyList() else voiceSegments,
-                mergeVoiceSegments = finalMergeVoiceSegments,
-                mergedSegmentCount = if (finalMergeVoiceSegments) voiceSegments.size else 0
+                voiceSegments = if (segmentConvertFailed || finalMergeVoiceSegments) emptyList() else voiceSegments
             )
         }.getOrElse {
             HLog.e("$TAG 小智AI 请求失败: ${it.message}", it)
@@ -1072,8 +1164,7 @@ object AutoReplyRuntime {
         }
 
         fun complete(request: XiaozhiSocketRequest) {
-            activeRequest.compareAndSet(request, null)
-            scheduleIdleClose()
+            if (activeRequest.compareAndSet(request, null) && !closed.get()) scheduleIdleClose()
         }
 
         fun touch() {
@@ -1109,6 +1200,7 @@ object AutoReplyRuntime {
         fun close(reason: String) {
             if (closed.compareAndSet(false, true)) {
                 xiaozhiSockets.remove(sessionKey, this)
+                activeRequest.getAndSet(null)?.onCancel?.invoke()
                 socketRef.getAndSet(null)?.close(1000, reason)
             }
         }
@@ -2458,15 +2550,18 @@ object AutoReplyRuntime {
             .replace("%atAll%", if (ctx.group) "[AtWx=$AT_ALL_WXID]" else "@所有人")
     }
 
-    // Upstream's quote API accepts a local ID. Resolve fast AddMsg events within the same chat first.
-    private fun sendObservedQuote(target: String, message: MessageContext, text: String): Boolean {
-        val store = WeChatApis.message().store() ?: return false
-        val local = if (message.msgId > 0L) store.getMessageById(message.msgId) else null
-        val source = local?.takeIf {
-            it.talker == target && (message.msgSvrId <= 0L || it.msgSvrId == message.msgSvrId)
-        } ?: if (message.msgSvrId > 0L) store.getMessageBySvrId(target, message.msgSvrId) else null
-        if (source == null || source.talker != target || source.msgId <= 0L || !workGuard.isCurrent()) return false
-        return WeChatApis.message().sender()?.sendQuote(target, source.msgId, text) == true
+    private fun quoteSource(talker: String, message: MessageContext): WeChatMessage? {
+        if (message.talker != talker) return null
+        val observed = message.sourceMessage
+        if (observed != null && observed.talker == talker && observed.msgSvrId > 0L &&
+            observed.msgSvrId == message.msgSvrId && observed.msgId == message.msgId
+        ) return observed
+        val store = WeChatApis.message().store() ?: return null
+        return when {
+            message.msgSvrId > 0L -> store.getMessageBySvrId(talker, message.msgSvrId)
+            message.msgId > 0L -> store.getMessageById(talker, message.msgId)
+            else -> null
+        }
     }
 
     private fun submitReply(action: () -> Boolean): Boolean = runCatching {
@@ -2475,7 +2570,7 @@ object AutoReplyRuntime {
         HLog.e("$TAG 提交回复失败: ${it.javaClass.simpleName}", it)
     }.getOrDefault(false)
 
-    private fun sendText(talker: String, content: String): Boolean {
+    private fun sendText(talker: String, content: String, quote: MessageContext? = null): Boolean {
         if (talker.isBlank() || content.isBlank()) return false
         val sender = WeChatApis.message().sender() ?: return false
         val atRegex = Regex("""\[AtWx=([^\]]+)]""")
@@ -2492,8 +2587,13 @@ object AutoReplyRuntime {
             }
             "@$name\u2005"
         }
+        val source = if (quote != null) quoteSource(talker, quote) ?: return false else null
         return submitReply {
-            if (atList.isEmpty()) sender.sendText(talker, text) else sender.sendTextWithAtList(talker, text, atList)
+            when {
+                source != null -> sender.sendQuote(talker, source, text, atList)
+                atList.isNotEmpty() -> sender.sendTextWithAtList(talker, text, atList)
+                else -> sender.sendText(talker, text)
+            }
         }
     }
 
@@ -2578,44 +2678,81 @@ object AutoReplyRuntime {
         return hour * 3600 + minute * 60 + second
     }
 
-    private fun modifyLabelIfNeeded(wxid: String, enabled: Boolean, label: String) {
-        if (!enabled || wxid.isBlank() || label.isBlank()) return
-        runCatching { WeChatApis.contact().contacts()?.modifyContactLabelList(wxid, label) }
-    }
+    private fun suggestedFriendLabels(settings: AutoReplySettings, flow: FriendFlow): Set<String> =
+        buildSet {
+            if (settings.getBoolean(flow.labelNewFriendEnable, false)) add("新加好友")
+            if (settings.getBoolean(flow.labelDateEnable, false)) {
+                add(formatDate(settings.getString(flow.labelDateFormat, "yyyy-MM-dd"), "yyyy-MM-dd"))
+            }
+        }
 
-    private fun applyFriendLabels(settings: AutoReplySettings, wxid: String, keys: FriendAutomationKeys) {
-        if (wxid.isBlank()) return
-        val labels = linkedSetOf<String>()
-        if (settings.getBoolean(keys.labelNewFriendEnable, false)) {
-            labels += "新加好友"
+    private fun configuredFriendLabels(settings: AutoReplySettings, flow: FriendFlow): Set<String> =
+        suggestedFriendLabels(settings, flow).toMutableSet().apply {
+            if (settings.getBoolean(flow.labelExistingEnable, false)) {
+                addAll(splitSavedNames(settings.getString(flow.labelSelectedNames, "")))
+            }
         }
-        if (settings.getBoolean(keys.labelDateEnable, false)) {
-            labels += formatDate(settings.getString(keys.labelDateFormat, "yyyy-MM-dd"), "yyyy-MM-dd")
-        }
-        if (settings.getBoolean(keys.labelExistingEnable, false)) {
-            labels += splitSavedNames(settings.getString(keys.labelSelectedNames, ""))
-        }
-        if (labels.isEmpty()) return
+
+    private fun configuredLegacyLabel(settings: AutoReplySettings, flow: FriendFlow): String =
+        if (settings.getBoolean(flow.tagEnable, false)) settings.getString(flow.tagName, "").trim() else ""
+
+    private fun applyFriendLabels(
+        wxid: String,
+        selected: Set<String>,
+        legacyLabel: String,
+        current: () -> Boolean,
+        createMissing: Set<String> = selected
+    ) {
+        if (selected.isEmpty() && legacyLabel.isEmpty()) return
+        val labels = selected.toMutableSet()
         val contacts = WeChatApis.contact().contacts() ?: return
-        labels.forEach { label ->
-            runCatching { contacts.addContactLabel(label) }
-                .onFailure { HLog.e("$TAG 创建好友标签失败: $label ${it.message}", it) }
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        val requested = mutableSetOf<String>()
+        awaitFriendSync("好友标签同步", current, ready = {
+            if (!contacts.isFriendContactReady(wxid)) return@awaitFriendSync false
+            val synced = contacts.getSyncedContactLabels()?.mapTo(hashSetOf()) { it.labelName }
+                ?: return@awaitFriendSync false
+            // 旧配置只选择已有标签。新建接口返回的是预估 ID，必须等待正式标签落库。
+            if (legacyLabel.isNotEmpty() && legacyLabel in synced) labels += legacyLabel
+            labels.retainAll(synced + createMissing)
+            val missing = labels - synced
+            for (name in missing) {
+                if (!requested.add(name)) continue
+                if (!current()) return@awaitFriendSync false
+                // 同一账号连续通过多个好友时，共用尚未完成的同名标签创建请求。
+                val key = account to name
+                val started = SystemClock.elapsedRealtime()
+                if (pendingLabelCreations.putIfAbsent(key, started) != null) continue
+                scheduler.schedule({ pendingLabelCreations.remove(key, started) },
+                    FRIEND_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                if (contacts.addContactLabel(name).isBlank()) {
+                    pendingLabelCreations.remove(key, started)
+                    HLog.e("$TAG 好友标签创建请求提交失败")
+                }
+            }
+            missing.isEmpty()
+        }) {
+            labels.forEach { pendingLabelCreations.remove(account to it) }
+            if (labels.isEmpty() || !contacts.isFriendContactReady(wxid) || !current()) return@awaitFriendSync
+            if (!contacts.modifyContactLabelList(wxid, labels.toList())) {
+                HLog.e("$TAG 自动追加好友标签失败")
+            }
         }
-        runCatching { contacts.modifyContactLabelList(wxid, labels.toList()) }
-            .onFailure { HLog.e("$TAG 修改好友标签失败: ${it.message}", it) }
     }
 
-    private fun applyFriendRemark(settings: AutoReplySettings, wxid: String, keys: FriendAutomationKeys) {
+    private fun applyFriendRemark(
+        settings: AutoReplySettings, wxid: String, flow: FriendFlow, current: () -> Boolean
+    ) {
         if (wxid.isBlank()) return
         val parts = mutableListOf<String>()
-        if (settings.getBoolean(keys.remarkNewFriendEnable, false)) {
+        if (settings.getBoolean(flow.remarkNewFriendEnable, false)) {
             parts += "新加好友"
         }
-        if (settings.getBoolean(keys.remarkDateEnable, false)) {
-            parts += formatDate(settings.getString(keys.remarkDateFormat, "yyMMdd"), "yyMMdd")
+        if (settings.getBoolean(flow.remarkDateEnable, false)) {
+            parts += formatDate(settings.getString(flow.remarkDateFormat, "yyMMdd"), "yyMMdd")
         }
-        if (settings.getBoolean(keys.remarkCustomEnable, false)) {
-            settings.getString(keys.remarkCustomText, "").trim()
+        if (settings.getBoolean(flow.remarkCustomEnable, false)) {
+            settings.getString(flow.remarkCustomText, "").trim()
                 .takeIf { it.isNotBlank() }
                 ?.let { parts += it }
         }
@@ -2625,11 +2762,12 @@ object AutoReplyRuntime {
         val nickname = contacts.getContact(wxid)?.let { contact ->
             contact.nickname.ifBlank { contact.displayName() }.ifBlank { wxid }
         } ?: wxid
-        val remark = if (settings.getBoolean(keys.remarkNicknameSuffixEnable, false)) {
+        val remark = if (settings.getBoolean(flow.remarkNicknameSuffixEnable, false)) {
             nickname + suffix
         } else {
             suffix
         }
+        if (!current()) return
         runCatching { contacts.modifyContactRemark(wxid, remark) }
             .onFailure { HLog.e("$TAG 修改好友备注失败: ${it.message}", it) }
     }
@@ -2667,6 +2805,7 @@ object AutoReplyRuntime {
         val content: String = "",
         val msgId: Long = 0L,
         val msgSvrId: Long = 0L,
+        val sourceMessage: WeChatMessage? = null,
         val group: Boolean = false,
         val atMe: Boolean = false,
         val atAll: Boolean = false,
@@ -2678,58 +2817,13 @@ object AutoReplyRuntime {
     private data class XiaozhiReply(
         val text: String = "",
         val voicePath: String = "",
-        val voiceBytes: Long = 0L,
         val durationMs: Int = 0,
-        val voiceSegments: List<XiaozhiVoiceSegment> = emptyList(),
-        val mergeVoiceSegments: Boolean = false,
-        val mergedSegmentCount: Int = 0
+        val voiceSegments: List<XiaozhiVoiceSegment> = emptyList()
     )
 
     private data class XiaozhiVoiceSegment(
         val file: File,
         val durationMs: Int
-    )
-
-    private data class FriendAutomationKeys(
-        val labelNewFriendEnable: String,
-        val labelDateEnable: String,
-        val labelDateFormat: String,
-        val labelExistingEnable: String,
-        val labelSelectedNames: String,
-        val remarkNewFriendEnable: String,
-        val remarkNicknameSuffixEnable: String,
-        val remarkDateEnable: String,
-        val remarkDateFormat: String,
-        val remarkCustomEnable: String,
-        val remarkCustomText: String
-    )
-
-    private val autoAcceptAutomationKeys = FriendAutomationKeys(
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_FORMAT,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_EXISTING_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_SELECTED_NAMES,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NICKNAME_SUFFIX_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_FORMAT,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_TEXT
-    )
-
-    private val greetAcceptedAutomationKeys = FriendAutomationKeys(
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_FORMAT,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_EXISTING_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_SELECTED_NAMES,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NICKNAME_SUFFIX_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_FORMAT,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_TEXT
     )
 }
 

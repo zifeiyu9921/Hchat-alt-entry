@@ -7,7 +7,6 @@ import h.Hchat.hooks.items.shortvideo.FinderMediaDownloadSupport
 import h.Hchat.utils.HLog
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -25,7 +24,8 @@ object ScriptMessageHook {
     private val USERNAME_REGEX = Regex("[a-z0-9_\\-.]{3,}")
     @Volatile
     private var installed = false
-    private val recentMessages = ConcurrentHashMap<String, Long>()
+    private val recentMessages = LinkedHashMap<String, Long>()
+    private var nextCleanupMs = 0L
     private val droppedMessages = AtomicLong()
     private val nextOverflowLogAtMs = AtomicLong()
     private val dispatchExecutor = ThreadPoolExecutor(
@@ -82,24 +82,40 @@ object ScriptMessageHook {
     }
 
     fun clearPendingMessages() {
-        dispatchExecutor.queue.clear()
-        recentMessages.clear()
+        synchronized(recentMessages) {
+            dispatchExecutor.queue.clear()
+            recentMessages.clear()
+            nextCleanupMs = 0L
+        }
     }
 
     private fun dispatchMessageDedup(message: ScriptMessageBean) {
         if (!ScriptPluginRuntime.hasHandleMsgCallbacks()) return
-        val now = System.currentTimeMillis()
-        cleanup(now)
         val keys = dedupKeys(message)
-        if (keys.any { key ->
-                val previous = recentMessages[key]
-                previous != null && now - previous < dedupWindowMs(key)
-            }) {
-            return
+        synchronized(recentMessages) {
+            val now = SystemClock.elapsedRealtime()
+            for (key in keys) {
+                val previous = recentMessages[key] ?: continue
+                if (now - previous < dedupWindowMs(key)) return
+            }
+            val dispatch = ScriptPluginRuntime.captureHandleMsgDispatch(message) ?: return
+            if (now >= nextCleanupMs && recentMessages.size >= 128) {
+                recentMessages.entries.removeIf { now - it.value >= dedupWindowMs(it.key) }
+                nextCleanupMs = now + DEDUP_WINDOW_MS
+            }
+            for (key in keys) {
+                // 重用过期键时移到末尾，容量淘汰只取最早写入的键。
+                recentMessages.remove(key)
+                recentMessages[key] = now
+            }
+            while (recentMessages.size > MAX_RECENT_MESSAGES) {
+                recentMessages.remove(recentMessages.keys.first())
+            }
+            enqueueDispatch(dispatch)
         }
-        val dispatch = ScriptPluginRuntime.captureHandleMsgDispatch(message) ?: return
-        keys.forEach { key -> recentMessages[key] = now }
-        trimRecentMessages()
+    }
+
+    private fun enqueueDispatch(dispatch: Runnable) {
         try {
             dispatchExecutor.execute {
                 if (!ScriptPluginRuntime.hasHandleMsgCallbacks()) return@execute
@@ -268,19 +284,5 @@ object ScriptMessageHook {
         return lower.endsWith("@openim")
                 || lower.endsWith("@chatroom")
                 || lower.matches(USERNAME_REGEX)
-    }
-
-    private fun cleanup(now: Long) {
-        if (recentMessages.size >= 128) {
-            recentMessages.entries.removeIf { now - it.value > dedupWindowMs(it.key) }
-        }
-        trimRecentMessages()
-    }
-
-    private fun trimRecentMessages() {
-        while (recentMessages.size > MAX_RECENT_MESSAGES) {
-            val oldest = recentMessages.entries.minByOrNull { it.value } ?: return
-            if (!recentMessages.remove(oldest.key, oldest.value)) continue
-        }
     }
 }

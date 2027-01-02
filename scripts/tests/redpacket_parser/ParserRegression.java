@@ -29,6 +29,11 @@ public final class ParserRegression {
         equal(true, RedPacketParser.isUnionLuckyMoney("", "friend", NORMAL + "&scene=1005"), "scene alias field");
         equal(1005, RedPacketParser.getLuckyMoneySceneId("<union_source>0</union_source>", "friend", NORMAL + "&sceneid=1002"), "structured union source");
         equal(true, RedPacketParser.isUnionLuckyMoney("", "friend", NORMAL + "&union_source=0"), "URL union source");
+        String nested = "<appmsg><refermsg><wcpayinfo><sceneid>1005</sceneid><union_source>1</union_source>"
+                + "<wishing>old</wishing></wcpayinfo></refermsg>"
+                + "<wcpayinfo><sceneid>1001</sceneid><wishing>current</wishing></wcpayinfo></appmsg>";
+        equal(1001, RedPacketParser.getLuckyMoneySceneId(nested, "friend", NORMAL), "引用的企业场景不覆盖当前红包");
+        equal("current", RedPacketParser.redPacketKeywordText(nested), "只匹配当前红包祝福语");
         equal("line1\nline2 &amp;", RedPacketParser.getXmlParamByTag("<wishing><![CDATA[line1\nline2 &amp;]]></wishing>", "wishing"), "multiline CDATA stays literal");
         equal("A&B <C> \"D\" 'E' &amp;", RedPacketParser.getXmlParamByTag("<wishing>A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos; &amp;amp;</wishing>", "wishing"), "plain XML entities decode once");
         equal("1005", RedPacketParser.getXmlParamByTag("<sceneid>&#49;005</sceneid>", "sceneid"), "numeric XML entity");

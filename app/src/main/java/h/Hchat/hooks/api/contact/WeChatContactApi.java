@@ -2,6 +2,7 @@ package h.Hchat.hooks.api.contact;
 
 import android.text.TextUtils;
 import android.content.ContentValues;
+import android.database.Cursor;
 
 import h.Hchat.dexkit.DexFinder;
 import h.Hchat.hooks.api.media.WeChatInternalServices;
@@ -332,6 +333,14 @@ public final class WeChatContactApi {
         return chatRoomNotify != null ? chatRoomNotify == 0 : null;
     }
 
+    /** 好友验证入队后，先等微信把联系人写成有效好友。 */
+    public boolean isFriendContactReady(String username) {
+        if (TextUtils.isEmpty(username)) return false;
+        return username.equals(databaseApi.queryFirstString(
+                "SELECT username FROM rcontact WHERE username=? AND deleteFlag=0 AND (type & 1)!=0 LIMIT 1",
+                new String[]{username}, "username"));
+    }
+
     public boolean isFriend(String wxId) {
         if (TextUtils.isEmpty(wxId)) return false;
         List<Map<String, Object>> rows = databaseApi.query(
@@ -556,18 +565,40 @@ public final class WeChatContactApi {
         return !TextUtils.isEmpty(reserved2) ? reserved2 : reserved1;
     }
 
+    /** 仅读取正式标签的名称和 ID。null 表示本次未能读取，空列表表示尚无正式标签。 */
+    public List<ContactLabelBean> getSyncedContactLabels() {
+        return readLabelDefinitions(true);
+    }
+
+    private List<ContactLabelBean> readLabelDefinitions(boolean syncedOnly) {
+        LabelTableInfo info = findContactLabelTable();
+        if (info == null) return null;
+        String id = quoteColumn(info.idColumn);
+        String name = quoteColumn(info.nameColumn);
+        String sql = "SELECT " + id + ", " + name + " FROM " + databaseApi.quoteTable(info.table)
+                + (syncedOnly ? " WHERE isTemporary=0" : "")
+                + " ORDER BY CAST(" + id + " AS INTEGER), " + name;
+        try (Cursor cursor = databaseApi.rawQuery(sql, null)) {
+            if (cursor == null) return null;
+            List<ContactLabelBean> labels = new ArrayList<>();
+            while (cursor.moveToNext()) {
+                String labelId = cursor.getString(0);
+                String labelName = cursor.getString(1);
+                if (TextUtils.isEmpty(labelId) && (syncedOnly || TextUtils.isEmpty(labelName))) continue;
+                labels.add(new ContactLabelBean(labelId, labelName, Collections.emptyList()));
+            }
+            return labels;
+        } catch (Throwable e) {
+            log("读取标签定义失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     public List<ContactLabelBean> getContactLabelList() {
         List<ContactLabelBean> result = new ArrayList<>();
-        LabelTableInfo info = findContactLabelTable();
-        if (info == null) return result;
+        List<ContactLabelBean> labels = readLabelDefinitions(false);
+        if (labels == null || labels.isEmpty()) return result;
         try {
-            String sql = "SELECT " + quoteColumn(info.idColumn) + " AS labelId, "
-                    + quoteColumn(info.nameColumn) + " AS labelName"
-                    + " FROM " + databaseApi.quoteTable(info.table)
-                    + " ORDER BY CAST(" + quoteColumn(info.idColumn) + " AS INTEGER), "
-                    + quoteColumn(info.nameColumn);
-            List<Map<String, Object>> labelRows = databaseApi.query(sql, null);
-            if (labelRows.isEmpty()) return result;
             Map<String, Set<String>> usersByLabelId = new LinkedHashMap<>();
             String labelIdsColumn = findRcontactLabelIdsColumn();
             if (!TextUtils.isEmpty(labelIdsColumn)) {
@@ -585,13 +616,9 @@ public final class WeChatContactApi {
                     }
                 }
             }
-            for (Map<String, Object> row : labelRows) {
-                String labelId = str(row, "labelId");
-                String labelName = str(row, "labelName");
-                if (TextUtils.isEmpty(labelId) && TextUtils.isEmpty(labelName)) continue;
-                List<String> users = new ArrayList<>(
-                        usersByLabelId.getOrDefault(labelId, Collections.emptySet()));
-                result.add(new ContactLabelBean(labelId, labelName, users));
+            for (ContactLabelBean label : labels) {
+                Set<String> users = usersByLabelId.getOrDefault(label.getLabelId(), Collections.emptySet());
+                result.add(new ContactLabelBean(label.getLabelId(), label.getLabelName(), new ArrayList<>(users)));
             }
         } catch (Throwable e) {
             log("获取标签列表失败: " + e.getMessage());
@@ -648,7 +675,9 @@ public final class WeChatContactApi {
     public String addContactLabel(String labelName) {
         if (TextUtils.isEmpty(labelName)) return "";
         String cleanName = labelName.trim();
-        for (ContactLabelBean label : getContactLabelList()) {
+        List<ContactLabelBean> labels = getSyncedContactLabels();
+        if (labels == null) return "";
+        for (ContactLabelBean label : labels) {
             if (cleanName.equals(label.getLabelName()) || cleanName.equals(label.getName())) {
                 return label.getLabelId();
             }
@@ -668,11 +697,11 @@ public final class WeChatContactApi {
         String labelIdsColumn = findRcontactLabelIdsColumn();
         if (TextUtils.isEmpty(labelIdsColumn)) return false;
 
-        String currentLabelIds = databaseApi.queryFirstString(
+        List<Map<String, Object>> rows = databaseApi.query(
                 "SELECT " + quoteColumn(labelIdsColumn) + " AS labelIds FROM rcontact WHERE username=? LIMIT 1",
-                new String[]{username},
-                "labelIds");
-        String labelIdsValue = buildContactLabelIdsValue(currentLabelIds, labelNames);
+                new String[]{username});
+        if (rows.isEmpty()) return false;
+        String labelIdsValue = buildContactLabelIdsValue(str(rows.get(0), "labelIds"), labelNames);
         if (labelIdsValue == null) return false;
         return applyContactLabelIds(username, labelIdsColumn, labelIdsValue);
     }
@@ -985,7 +1014,8 @@ public final class WeChatContactApi {
             }
         }
         if (cleanNames.isEmpty()) return "";
-        List<ContactLabelBean> labels = getContactLabelList();
+        List<ContactLabelBean> labels = getSyncedContactLabels();
+        if (labels == null) return null;
         List<String> labelIds = labelIdsByNames(cleanNames, labels);
         if (labelIds.size() != cleanNames.size()) {
             log("生成好友标签ID失败: 存在尚未同步的标签 names=" + cleanNames);
@@ -1058,6 +1088,9 @@ public final class WeChatContactApi {
     }
 
     private boolean sendAddContactLabel(String labelName) {
+        if (dexFinder != null && dexFinder.addContactLabelCtorString == null) {
+            dexFinder.resolveContactLabelNetworkApi();
+        }
         Constructor<?> ctor = dexFinder != null ? dexFinder.addContactLabelCtorString : null;
         if (ctor == null || networkDispatcher == null || dexFinder == null) {
             log("增加联系人标签失败: 网络API未就绪");
@@ -1078,6 +1111,10 @@ public final class WeChatContactApi {
     private boolean sendModifyContactLabelList(String username, String labelIdsValue) {
         if (sendModifyContactLabelListByPb(username, labelIdsValue)) {
             return true;
+        }
+        if (dexFinder != null && (dexFinder.modifyContactLabelListCtor == null
+                || dexFinder.modifyContactLabelItemClass == null)) {
+            dexFinder.resolveContactLabelNetworkApi();
         }
         Constructor<?> ctor = dexFinder != null ? dexFinder.modifyContactLabelListCtor : null;
         if (ctor == null || networkDispatcher == null || dexFinder == null) {
@@ -1168,6 +1205,10 @@ public final class WeChatContactApi {
     private Class<?> resolveModifyContactLabelItemClass(Constructor<?> sceneCtor) {
         Class<?> cached = modifyContactLabelItemClass;
         if (cached != null) return cached;
+        if (dexFinder != null && dexFinder.modifyContactLabelItemClass != null) {
+            modifyContactLabelItemClass = dexFinder.modifyContactLabelItemClass;
+            return modifyContactLabelItemClass;
+        }
         if (sceneCtor == null) return null;
         try {
             Object scene = KavaReflector.newInstance(sceneCtor, new LinkedList<>());
@@ -1186,6 +1227,13 @@ public final class WeChatContactApi {
                 if (usernameField.getType() != String.class || labelIdsField.getType() != String.class) continue;
                 modifyContactLabelItemClass = itemClass;
                 return modifyContactLabelItemClass;
+            }
+            if (dexFinder != null) {
+                Class<?> fromDex = dexFinder.findModifyContactLabelItemClass(requestPb.getClass());
+                if (fromDex != null) {
+                    modifyContactLabelItemClass = fromDex;
+                    return modifyContactLabelItemClass;
+                }
             }
         } catch (Throwable e) {
             log("解析标签请求项类型失败: " + e.getMessage());
@@ -1259,7 +1307,10 @@ public final class WeChatContactApi {
     private void installNetworkHook() {
         if (networkHookInstalled || networkDispatcher == null || dexFinder == null) return;
         if (dexFinder.netQueueClass == null && dexFinder.netQueueCandidateClasses.isEmpty()) return;
-        networkDispatcher.hookNetworkQueue(dexFinder.netQueueClass, dexFinder.netQueueCandidateClasses);
+        networkDispatcher.hookNetworkQueue(
+                dexFinder.netQueueClass,
+                dexFinder.netQueueCandidateClasses,
+                dexFinder.mmKernelClass);
         networkHookInstalled = true;
     }
 
@@ -1408,6 +1459,7 @@ public final class WeChatContactApi {
         boolean exists = false;
         try {
             List<Map<String, Object>> rows = databaseApi.query("PRAGMA table_info(" + table + ")", null);
+            if (rows.isEmpty()) return false;
             for (Map<String, Object> row : rows) {
                 if (column.equalsIgnoreCase(str(row, "name"))) {
                     exists = true;

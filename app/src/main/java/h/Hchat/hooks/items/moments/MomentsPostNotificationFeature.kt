@@ -215,7 +215,7 @@ private class MomentsPostNotificationRuntime(
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val timeline = Intent().apply {
-            component = ComponentName(context.packageName, "com.tencent.mm.plugin.sns.ui.SnsTimeLineUI")
+            component = ComponentName(context.packageName, "com.tencent.mm.plugin.sns.ui.improve.ImproveSnsTimelineUI")
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         var flags = PendingIntent.FLAG_UPDATE_CURRENT

@@ -2,6 +2,11 @@ package h.Hchat.hooks.api.message;
 
 import h.Hchat.hooks.api.model.WeChatMessage;
 import h.Hchat.hooks.api.model.WeChatParsedMessage;
+import h.Hchat.utils.KavaReflector;
+import h.Hchat.utils.XmlValueReader;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 
 public final class ParserRegression {
@@ -98,7 +103,30 @@ public final class ParserRegression {
         equal(mention, WeChatMessage.classifyAtMention(result.msgSource, result.content, SELF), label + " mention");
     }
 
+    private static void storedMentions() {
+        String users = source("wxid_a,wxid_b");
+        byte[] bytes = users.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buffer = ByteBuffer.allocate(bytes.length + 16);
+        buffer.put((byte) '{').putShort((short) 2).putShort((short) 0).putInt(4);
+        buffer.putShort((short) bytes.length).put(bytes).putInt(7).put((byte) '}');
+        equal(users, WeChatMessage.msgSourceFromLvBuffer(buffer.array()), "third LV field");
+        buffer.putShort(9, (short) (bytes.length + 5));
+        equal("", WeChatMessage.msgSourceFromLvBuffer(buffer.array()), "truncated source");
+        equal(List.of("wxid_a", "wxid_b"), WeChatMessage.effectiveAtUserList(
+                users.replace("<", "&lt;").replace(">", "&gt;"), "@甲\u2005@乙\u2005", SELF), "escaped list");
+        equal(List.of("notify@all"), WeChatMessage.effectiveAtUserList(
+                source(SELF), "@所有人\u2005", SELF), "expanded @all");
+        equal(List.of(), WeChatMessage.effectiveAtUserList("", "@所有人\u2005", SELF), "typed label");
+
+        String quote = "<msg><appmsg><title><![CDATA[<msgsource>typed</msgsource>]]></title>"
+                + "<type>57</type><refermsg>" + source("old") + "</refermsg></appmsg>";
+        equal("", XmlValueReader.getAppMsgSource(quote + "</msg>"), "ignore quoted and typed sources");
+        equal(List.of("wxid_a", "wxid_b"), WeChatMessage.parseAtUserList(
+                XmlValueReader.getAppMsgSource(quote + users + "</msg>")), "outer mentions only");
+    }
+
     public static void main(String[] args) {
+        storedMentions();
         // The content has no @ label; classification must consume the real tag10 source.
         parsed(true, 1, "notice", source("notify@all"), 0, WeChatMessage.AtMentionType.AT_ALL);
         parsed(true, 1, "notice", source("notify@all"), 17, WeChatMessage.AtMentionType.AT_ALL);
@@ -121,6 +149,16 @@ public final class ParserRegression {
         equal("wxid_bob", result.talker, "direct talker unchanged");
         equal(false, result.groupMessage, "direct group flag unchanged");
         equal(null, PARSER.parseAddMsg(null, SELF), "null AddMsg unchanged");
+
+        int warmed = KavaReflector.fieldLookups;
+        for (int i = 0; i < 100; i++) {
+            String content = "member" + i + ":\nmessage " + i;
+            Object value = message(i % 2 == 0, 1, content, "", 0);
+            WeChatParsedMessage next = PARSER.parseAddMsg(value, SELF);
+            equal(content, next.content, "read fresh content from each instance");
+            equal("member" + i, next.sender, "read fresh sender from each instance");
+        }
+        equal(warmed, KavaReflector.fieldLookups, "reuse resolved and missing fields across both layouts");
         System.out.println("Message parser regression passed: " + checks + " checks");
     }
 }

@@ -3,7 +3,6 @@ package h.Hchat.hooks.items.articleads
 import android.content.SharedPreferences
 import android.view.View
 import android.webkit.ValueCallback
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
@@ -30,7 +29,7 @@ class RemoveArticleAdsFeature : BaseFeature() {
 
     override fun onFeatureInit(context: FeatureContext) {
         registerSettingsProvider(object : SimpleFeatureSettingsProvider(
-            ID, name(), "仅适配微信 8.0.80；拦截公众号文章页中已识别的广告，保留正文和正常评论",
+            ID, name(), "支持微信 8.0.80/8.0.81，隐藏公众号文章页中已识别的广告",
             FeatureSettingsProvider.CATEGORY_PRACTICAL
         ) {})
     }
@@ -62,7 +61,11 @@ class RemoveArticleAdsFeature : BaseFeature() {
         const val ID = "remove_article_ads"
         const val KEY_ENABLE = "enabled"
         const val DEFAULT_ENABLE = false
-        const val SUPPORTED_WECHAT_VERSION = "8.0.80"
+        private val pageClients = mapOf(
+            "8.0.80" to "com.tencent.mm.plugin.webview.core.f3",
+            "8.0.81" to "y85.f3"
+        )
+        val SUPPORTED_WECHAT_VERSIONS = pageClients.keys
         private const val TAG = "[Hchat:ArticleAds]"
         @Volatile private var runtime: ArticleAdsRuntime? = null
         @Volatile private var mounted = false
@@ -110,8 +113,9 @@ class RemoveArticleAdsFeature : BaseFeature() {
             fun install() {
                 val version = context.hostContext().packageManager
                     .getPackageInfo(context.hostContext().packageName, 0).versionName.orEmpty()
-                    if (version != SUPPORTED_WECHAT_VERSION) {
-                    lastError = "当前仅核对微信 8.0.80，检测到 $version"
+                val clientName = pageClients[version]
+                if (clientName == null) {
+                    lastError = "当前仅核对微信 ${SUPPORTED_WECHAT_VERSIONS.joinToString("/")}，检测到 $version"
                     AdFeatureLog.e("$TAG $lastError")
                     return
                 }
@@ -120,13 +124,15 @@ class RemoveArticleAdsFeature : BaseFeature() {
                     ?: error("XWeb WebView 不存在")
                 val mmWeb = KavaReflector.loadClass("com.tencent.mm.ui.widget.MMWebView", loader)
                     ?: error("MMWebView 不存在")
-                val client = KavaReflector.loadClass("com.tencent.mm.plugin.webview.core.f3", loader)
-                    ?: error("文章控制器不存在")
+                val client = KavaReflector.loadClass(clientName, loader)
+                    ?: error("微信 $version 文章控制器 $clientName 不存在")
                 val activity = KavaReflector.loadClass("com.tencent.mm.plugin.webview.ui.tools.WebViewUI", loader)
                     ?: error("网页容器不存在")
                 val finish = KavaReflector.findDeclaredMethod(client, "p", web, String::class.java)
-                    ?: error("文章页面完成回调不存在")
-                check(finish.returnType == Void.TYPE && !KavaReflector.isStatic(finish))
+                    ?: error("微信 $version 未找到 $clientName.p(WebView,String)")
+                check(finish.returnType == Void.TYPE && !KavaReflector.isStatic(finish) && !KavaReflector.isAbstract(finish)) {
+                    "微信 $version 文章页面完成回调签名异常 $finish"
+                }
                 evaluate = KavaReflector.findMethodRecursive(
                     mmWeb, "evaluateJavascript", String::class.java, ValueCallback::class.java
                 ) ?: error("脚本执行接口不存在")
@@ -137,35 +143,54 @@ class RemoveArticleAdsFeature : BaseFeature() {
                 val webField = KavaReflector.findDeclaredField(activity, "f")
                     ?: error("网页字段不存在")
                 check(webField.type == mmWeb && evaluate.returnType == Void.TYPE && getUrl.returnType == String::class.java)
-                HookRegistry.get().hook(finish, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (param.hasThrowable() || destroyed) return
-                        val view = param.args?.getOrNull(0) as? View ?: return
-                        if (!mmWeb.isInstance(view)) return
-                        val url = param.args?.getOrNull(1) as? String ?: return
-                        rememberPage(view, url)
-                    }
-                })
-                for (name in listOf("onResume", "onPause", "onDestroy")) {
-                    val method = KavaReflector.findDeclaredMethod(activity, name) ?: continue
-                    HookRegistry.get().hook(method, object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            if (name != "onPause" || destroyed) return
-                            val view = KavaReflector.readField(webField, param.thisObject) as? View ?: return
-                            // 切到后台只停扫描、保留已隐藏结果，避免返回时广告重新闪一下。
-                            val state = currentPage(view) ?: return
-                            if (state.applied) dispatch(view, state, enabled(), true)
-                        }
-                        override fun afterHookedMethod(param: MethodHookParam) {
-                            if (destroyed) return
-                            val view = KavaReflector.readField(webField, param.thisObject) as? View ?: return
-                            if (name == "onDestroy") {
-                                synchronized(pages) { pages.remove(view) }
-                            } else if (name == "onResume") {
-                                currentUrl(view)?.let { rememberPage(view, it) }
+                HookRegistry.get().intercept(finish, "remove_article_ads.page_finish") { chain ->
+                    val result = chain.proceed()
+                    if (!destroyed) {
+                        runCatching {
+                            val view = chain.args.getOrNull(0) as? View
+                            val url = chain.args.getOrNull(1) as? String
+                            if (view != null && mmWeb.isInstance(view) && url != null) {
+                                rememberPage(view, url)
                             }
                         }
-                    })
+                    }
+                    result
+                }
+                for (name in listOf("onResume", "onPause", "onDestroy")) {
+                    val method = KavaReflector.findDeclaredMethod(activity, name) ?: continue
+                    HookRegistry.get().intercept(method, "remove_article_ads.webview_$name") { chain ->
+                        if (name == "onPause" && !destroyed) {
+                            runCatching {
+                                val view = KavaReflector.readField(webField, chain.thisObject) as? View
+                                val state = view?.let(::currentPage)
+                                // 切到后台只停扫描、保留已隐藏结果，避免返回时广告重新闪一下。
+                                if (view != null && state != null && state.applied) {
+                                    dispatch(view, state, enabled(), true)
+                                }
+                            }
+                        }
+                        if (name == "onDestroy") {
+                            try {
+                                chain.proceed()
+                            } finally {
+                                if (!destroyed) {
+                                    runCatching {
+                                        val view = KavaReflector.readField(webField, chain.thisObject) as? View
+                                        if (view != null) synchronized(pages) { pages.remove(view) }
+                                    }
+                                }
+                            }
+                        } else {
+                            val result = chain.proceed()
+                            if (name == "onResume" && !destroyed) {
+                                runCatching {
+                                    val view = KavaReflector.readField(webField, chain.thisObject) as? View
+                                    if (view != null) currentUrl(view)?.let { rememberPage(view, it) }
+                                }
+                            }
+                            result
+                        }
+                    }
                 }
                 prefs.registerOnSharedPreferenceChangeListener(listener)
                 mounted = true

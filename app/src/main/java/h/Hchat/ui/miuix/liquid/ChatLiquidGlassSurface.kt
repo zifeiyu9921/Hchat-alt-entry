@@ -366,9 +366,34 @@ internal fun rememberOpaqueViewBackdrop(
     return lease.backdrop
 }
 
-private object SharedChatBackdropHub {
+internal object SharedChatBackdropHub {
     private val hubs = WeakHashMap<View, EnumMap<ChatBackdropBand, SharedBandSession>>()
     var lastAnyBandCaptureMs: Long = 0L
+
+    fun pruneStale(destroyedActivity: android.app.Activity? = null) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) return
+        val iter = hubs.entries.iterator()
+        while (iter.hasNext()) {
+            val (view, byBand) = iter.next()
+            val ownedByDestroyed = destroyedActivity != null && isViewOwnedByActivity(view, destroyedActivity)
+            if (ownedByDestroyed || !view.isAttachedToWindow) {
+                byBand.values.forEach(SharedBandSession::dispose)
+                byBand.clear()
+                iter.remove()
+            }
+        }
+    }
+
+    private fun isViewOwnedByActivity(view: View, activity: android.app.Activity): Boolean {
+        val decor = activity.window?.decorView
+        if (decor != null && view.rootView === decor) return true
+        var ctx = view.context
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx === activity) return true
+            ctx = ctx.baseContext
+        }
+        return ctx === activity
+    }
 
     fun acquire(
         sourceView: View,
@@ -405,7 +430,7 @@ private object SharedChatBackdropHub {
     }
 }
 
-private class SharedBandLease(
+internal class SharedBandLease(
     val session: SharedBandSession,
     private val graphicsContext: GraphicsContext,
     val blurredLayer: GraphicsLayer,
@@ -439,7 +464,7 @@ private class SharedBandLease(
     }
 }
 
-private class SharedBandSession(
+internal class SharedBandSession(
     val sourceView: View,
     val band: ChatBackdropBand,
     private val graphicsContext: GraphicsContext
@@ -1295,6 +1320,23 @@ internal class ChatEmbeddedComposeOwner :
 
     fun installComposition(view: ComposeView) {
         composeRuntime.value.install(view)
+    }
+
+    fun syncVisibility(host: View) {
+        if (composeRuntime.isInitialized()) {
+            composeRuntime.value.syncVisibility(host)
+        } else {
+            val current = lifecycleRegistry.currentState
+            if (current == Lifecycle.State.DESTROYED || !current.isAtLeast(Lifecycle.State.CREATED)) return
+            val target = when {
+                !host.isAttachedToWindow || host.windowVisibility != View.VISIBLE || host.visibility == View.GONE ->
+                    Lifecycle.State.CREATED
+                host.isShown -> Lifecycle.State.RESUMED
+                host.measuredWidth > 0 && host.measuredHeight > 0 -> Lifecycle.State.CREATED
+                else -> Lifecycle.State.STARTED
+            }
+            if (current != target) lifecycleRegistry.currentState = target
+        }
     }
 
     fun attach() {

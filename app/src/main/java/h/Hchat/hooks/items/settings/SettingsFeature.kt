@@ -7,7 +7,7 @@ import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.Feature
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.items.quickread.QuickMarkReadRuntime
-import h.Hchat.hooks.items.quickterminate.QuickTerminateRuntime
+import h.Hchat.hooks.items.quickrestart.QuickRestartRuntime
 import h.Hchat.ui.FeatureSettingsProvider
 import h.Hchat.utils.HLog
 
@@ -45,7 +45,7 @@ class SettingsFeature : Feature {
                 entrySettings.plusMenuEnabled() ||
                     entrySettings.pluginAgentPlusMenuEnabled() ||
                     QuickMarkReadRuntime.isPlusMenuEnabled(context.hostContext()) ||
-                    QuickTerminateRuntime.isEnabled(context.hostContext())
+                    QuickRestartRuntime.isEnabled(context.hostContext())
             )
 
             val injector = SettingsInjector(

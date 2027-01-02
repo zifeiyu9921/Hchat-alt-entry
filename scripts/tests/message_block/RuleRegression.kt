@@ -4,14 +4,9 @@ import android.content.Context
 import h.Hchat.hooks.api.model.WeChatParsedMessage
 import h.Hchat.preferences.HchatStorage
 
-class MessageBlockSettingsProvider
 private var checks = 0
-private val feature = MessageBlockFeature()
 private val settings = MessageBlockSettings(Context())
-private val shouldBlock = MessageBlockFeature::class.java.getDeclaredMethod(
-    "shouldBlock", MessageBlockSettings::class.java, WeChatParsedMessage::class.java
-).apply { isAccessible = true }
-private fun blocked(message: WeChatParsedMessage): Boolean = shouldBlock.invoke(feature, settings, message) as Boolean
+private fun blocked(message: WeChatParsedMessage): Boolean = MessageBlockRules(settings).matches(message)
 private fun expect(expected: Boolean, message: WeChatParsedMessage, reason: String) {
     check(blocked(message) == expected) { reason }
     checks++
@@ -117,5 +112,26 @@ fun main() {
     check(freshMember.targetId == "room@chatroom/new" && freshMember.templateIds == setOf("base") && !freshMember.customRules) {
         "新增群成员仍规范化成员键并使用默认模板"
     }; checks++
+    val scoped = savedMember.copy(enabled = true, quickBlockAll = true)
+    configure(listOf(scoped))
+    val snapshot = MessageBlockRules(settings)
+    check(snapshot.matches(text)) { "群内成员快捷屏蔽应按群和发送人匹配" }; checks++
+    check(!snapshot.matches(WeChatParsedMessage("hello", "", "member", "self", "member", "member", "", "",
+        false, false, 1, 1L, 11L, "", "self"))) { "不能影响同一成员的私聊" }; checks++
+    configure(emptyList())
+    check(snapshot.matches(text) && !blocked(text)) { "新规则生效不能改动正在处理的快照" }; checks++
+    val index = MessageBlockIndex()
+    val id = BlockedId("room", 50L)
+    index.put(id)
+    check(index.contains("room", 50L, 0L) && !index.contains("other", 50L, 0L)); checks++
+    check(!index.contains("room", 0L, 0L)); checks++
+    index.put(id.copy(local = 10L))
+    check(index.contains("room", 0L, 10L) && !index.contains("room", 51L, 10L)); checks++
+    check(index.ids("room") == listOf(50L to 10L)); checks++
+    index.put(id.copy(local = 11L))
+    check(!index.contains("room", 0L, 10L) && index.localIds(1) == listOf("room" to 11L)); checks++
+    index.put(BlockedId("room", 51L, 11L))
+    check(!index.contains("room", 50L, 0L) && index.count("room") == 1); checks++
+    check(index.remove("room", 51L) && !index.any()); checks++
     println("MessageBlock rules: $checks assertions passed")
 }

@@ -71,10 +71,10 @@ public final class RedPacketParser {
         String source = stripMessagePrefix(content.trim());
         StringBuilder text = new StringBuilder();
         for (String tag : RED_PACKET_USER_KEYWORD_TAGS) {
-            appendKeywordPart(text, getXmlParamByTag(source, tag), false);
+            appendKeywordPart(text, XmlValueReader.getAppMsgValue(source, tag), false);
         }
         for (String tag : RED_PACKET_VISIBLE_KEYWORD_TAGS) {
-            appendKeywordPart(text, getXmlParamByTag(source, tag), true);
+            appendKeywordPart(text, XmlValueReader.getAppMsgValue(source, tag), true);
         }
         if (text.length() > 0) return text.toString();
         return looksLikeXml(source) ? "" : source;
@@ -147,8 +147,8 @@ public final class RedPacketParser {
                 if (TextUtils.isEmpty(scene)) scene = getNativeUrlParam(nativeUrl, "scene_id");
                 if (TextUtils.isEmpty(scene)) scene = getNativeUrlParam(nativeUrl, "scene");
             }
-            if (TextUtils.isEmpty(scene)) scene = getXmlParamByTag(xmlContent, "sceneid");
-            if (TextUtils.isEmpty(scene)) scene = getXmlParamByTag(xmlContent, "scene_id");
+            if (TextUtils.isEmpty(scene)) scene = XmlValueReader.getAppMsgValue(xmlContent, "sceneid");
+            if (TextUtils.isEmpty(scene)) scene = XmlValueReader.getAppMsgValue(xmlContent, "scene_id");
             if (!TextUtils.isEmpty(scene)) return safeParseInt(scene, 1002);
         } catch (Throwable ignored) {}
         return 1002;
@@ -166,10 +166,10 @@ public final class RedPacketParser {
             if (url.startsWith("weixin://weixinunionhongbao/")) return true;
             for (String key : new String[]{"sceneid", "scene_id", "scene"}) {
                 if ("1005".equals(getNativeUrlParam(url, key))
-                        || "1005".equals(getXmlParamByTag(xmlContent, key).trim())) return true;
+                        || "1005".equals(XmlValueReader.getAppMsgValue(xmlContent, key))) return true;
             }
             return !TextUtils.isEmpty(getNativeUrlParam(url, "union_source"))
-                    || !TextUtils.isEmpty(getXmlParamByTag(xmlContent, "union_source").trim());
+                    || !TextUtils.isEmpty(XmlValueReader.getAppMsgValue(xmlContent, "union_source"));
         } catch (Throwable ignored) {
             return false;
         }

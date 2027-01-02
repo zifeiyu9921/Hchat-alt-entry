@@ -98,6 +98,12 @@ public final class WeChatVoiceApi {
     }
 
     public boolean send(String talker, String voicePath, int durationMillis) {
+        return sendIf(talker, voicePath, durationMillis, null);
+    }
+
+    /** 转码可能耗时，在主线程写入语音前重新核对发送目标。 */
+    public boolean sendIf(String talker, String voicePath, int durationMillis,
+                          java.util.function.BooleanSupplier canSubmit) {
         if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(voicePath)) {
             log("发送语音失败: talker/voicePath为空");
             return false;
@@ -117,7 +123,8 @@ public final class WeChatVoiceApi {
             return false;
         }
         try {
-            return runOnMainThread(() -> sendPrepared(talker, prepared, durationMillis));
+            return runOnMainThread(() -> (canSubmit == null || canSubmit.getAsBoolean())
+                    && sendPrepared(talker, prepared, durationMillis));
         } finally {
             prepared.deleteTemp();
         }
@@ -344,7 +351,16 @@ public final class WeChatVoiceApi {
         Method start = dexFinder.voicePlaybackStartMethod;
         Class<?> playerClass = start != null ? start.getDeclaringClass() : null;
         Constructor<?> constructor = KavaReflector.findConstructor(playerClass, Context.class, int.class);
-        Object player = KavaReflector.newInstance(constructor, hostContext, 0);
+        Object player = constructor != null
+                ? KavaReflector.newInstance(constructor, hostContext, 0)
+                : null;
+        if (player == null) {
+            Constructor<?> speedCtor = KavaReflector.findConstructor(
+                    playerClass, Context.class, int.class, float.class);
+            if (speedCtor != null) {
+                player = KavaReflector.newInstance(speedCtor, hostContext, 0, 1.0f);
+            }
+        }
         if (player == null) {
             log("播放原语音失败: 创建原生播放器失败");
             return false;
@@ -810,33 +826,8 @@ public final class WeChatVoiceApi {
     }
 
     private int detectDurationMillis(String path) {
-        int codecDuration = detectCodecDurationMillis(path);
-        if (codecDuration > 0) return codecDuration;
-        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
-        try {
-            retriever.setDataSource(path);
-            String duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            if (TextUtils.isEmpty(duration)) return 1000;
-            long millis = Long.parseLong(duration);
-            return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, millis));
-        } catch (Throwable ignored) {
-            return 1000;
-        } finally {
-            try {
-                retriever.release();
-            } catch (Throwable ignored) {
-            }
-        }
-    }
-
-    private int detectCodecDurationMillis(String path) {
-        try {
-            long duration = new SilkCodec().getDuration(path);
-            if (duration <= 0) return 0;
-            return (int) Math.min(Integer.MAX_VALUE, duration);
-        } catch (Throwable ignored) {
-            return 0;
-        }
+        int duration = AacCodec.getDurationCompat(path, new SilkCodec(), false);
+        return duration > 0 ? duration : 1000;
     }
 
     private boolean copyFile(File source, File target) {

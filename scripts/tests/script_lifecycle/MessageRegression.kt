@@ -30,7 +30,13 @@ fun main() {
     }
     changes.emit(1)
     check(started.await(5, TimeUnit.SECONDS))
-    for (id in 2L..400L) changes.emit(id)
+    val producers = List(8) { Thread { repeat(25) { changes.emit(2) } } }
+    producers.forEach { it.start() }
+    producers.forEach { it.join() }
+    for (id in 3L..1_500L) changes.emit(id)
+    val recentField = ScriptMessageHook::class.java.getDeclaredField("recentMessages").apply { isAccessible = true }
+    val recent = recentField.get(null) as Map<*, *>
+    check(recent.size <= 4096 && "msg:friend:1500" in recent && "msg:friend:1" !in recent)
     val field = ScriptMessageHook::class.java.getDeclaredField("dispatchExecutor").apply { isAccessible = true }
     val executor = field.get(null) as ThreadPoolExecutor
     check(executor.queue.size == 128) { "Message backlog not bounded" }
@@ -47,12 +53,12 @@ fun main() {
         check(unblock.await(5, TimeUnit.SECONDS))
         finished.countDown()
     }
-    changes.emit(1_000)
+    changes.emit(3_000)
     check(blocked.await(5, TimeUnit.SECONDS))
-    for (id in 1_001L..1_100L) changes.emit(id)
+    for (id in 3_001L..3_100L) changes.emit(id)
     ScriptPluginRuntime.enabled = false
     ScriptMessageHook.clearPendingMessages()
-    check(executor.queue.isEmpty()) { "Disabling consumers retained queued events" }
+    check(executor.queue.isEmpty() && recent.isEmpty()) { "Disabling consumers retained queued events or keys" }
     unblock.countDown()
     check(finished.await(5, TimeUnit.SECONDS))
 

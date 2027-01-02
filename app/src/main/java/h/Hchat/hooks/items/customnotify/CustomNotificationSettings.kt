@@ -22,12 +22,17 @@ class CustomNotificationSettings(context: Context?) {
 
     fun findRule(talker: String?): CustomNotificationRule? {
         if (talker.isNullOrBlank()) return null
-        return rules().firstOrNull { it.enabled && it.talker == talker }
+        return exactRule(talker)?.takeIf { it.enabled }
     }
 
     fun exactRule(talker: String?): CustomNotificationRule? {
         if (talker.isNullOrBlank()) return null
-        return rules().firstOrNull { it.talker == talker }
+        val raw = getString(KEY_RULES, "")
+        val legacyDnd = legacyIgnoreWechatDoNotDisturb()
+        val snapshot = cachedRules?.takeIf { it.raw == raw && it.legacyDnd == legacyDnd }
+            ?: RuleIndex(raw, legacyDnd, parseRules(raw, legacyDnd).associateBy { it.talker })
+                .also { cachedRules = it }
+        return snapshot.byTalker[talker]
     }
 
     fun defaultPrivateRule(): CustomNotificationRule {
@@ -106,7 +111,14 @@ class CustomNotificationSettings(context: Context?) {
         return getBoolean(LEGACY_KEY_IGNORE_WECHAT_DND, false)
     }
 
+    private class RuleIndex(
+        val raw: String,
+        val legacyDnd: Boolean,
+        val byTalker: Map<String, CustomNotificationRule>
+    )
+
     companion object {
+        @Volatile private var cachedRules: RuleIndex? = null
         const val PREFS_NAME = "Hchat_custom_notification"
         const val KEY_ENABLE = "custom_notification_enable"
         const val KEY_RULES = "custom_notification_rules"

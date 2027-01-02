@@ -53,6 +53,8 @@ class BSHImportDeclaration extends SimpleNode
                 if ( importPackage ) {
                     // import all (*) static members
                     Class<?> clas = ambigName.toClass( callstack, interpreter );
+                    Object receiver = interpreter.getClassManager().staticReceiver(clas);
+                    if (receiver != null) namespace.importObject(receiver);
                     namespace.importStatic( clas );
                 } else {
                     Object obj = null;
@@ -60,6 +62,20 @@ class BSHImportDeclaration extends SimpleNode
                     String name = Name.suffix(ambigName.text, 1);
                     try { // import static method from class
                         clas = namespace.getClass(Name.prefix(ambigName.text));
+                        BshClassManager manager = interpreter.getClassManager();
+                        Object receiver = manager.staticReceiver(clas);
+                        if (clas != null && (receiver != null || manager.anonymousFactory(clas) != null)) {
+                            BshClassManager.MemberCache cache = BshClassManager.memberCache.get(clas);
+                            if (cache.hasMember(name)) {
+                                boolean imported = false;
+                                for (Invocable method : cache.members(name)) {
+                                    if (receiver == null && !method.isStatic()) continue;
+                                    namespace.setMethod(new BshMethod(method, receiver));
+                                    imported = true;
+                                }
+                                if (imported) return Primitive.VOID;
+                            }
+                        }
                         obj = Reflect.staticMethodImport(clas, name);
                     } catch (Exception e) { /* ignore try field instead */ }
                     try { // import static field from class

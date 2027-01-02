@@ -6,6 +6,17 @@ import h.Hchat.ui.SimpleFeatureSettingsProvider
 class AutoReplySettingsProvider : SimpleFeatureSettingsProvider(
     AutoReplyFeature.ID,
     "自动回复",
-    "按规则回复消息，处理好友申请和通过后的欢迎语",
+    "设置消息回复规则和 AI 回复",
     FeatureSettingsProvider.CATEGORY_PRACTICAL
 )
+
+internal class FriendRequestSettingsProvider : SimpleFeatureSettingsProvider(
+    ID,
+    "好友请求",
+    "设置好友申请的通过方式、欢迎语、标签和备注",
+    FeatureSettingsProvider.CATEGORY_ENHANCE
+) {
+    companion object {
+        const val ID = "friend_request"
+    }
+}

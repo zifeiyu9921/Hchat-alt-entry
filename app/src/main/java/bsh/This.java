@@ -101,6 +101,13 @@ public final class This implements java.io.Serializable, Runnable
 
     private final InvocationHandler invocationHandler = new Handler();
 
+    /** A host callback that must distinguish a script exception from a null result. */
+    public static This scriptedTarget(Object callback) {
+        if (callback == null || !Proxy.isProxyClass(callback.getClass())) return null;
+        InvocationHandler handler = Proxy.getInvocationHandler(callback);
+        return handler instanceof Handler ? ((Handler) handler).target() : null;
+    }
+
     /**
         getThis() is a factory for bsh.This type references.  The capabilities
         of ".this" references in bsh are version dependent up until jdk1.3.
@@ -176,6 +183,8 @@ public final class This implements java.io.Serializable, Runnable
     */
     class Handler implements InvocationHandler, java.io.Serializable
     {
+        private This target() { return This.this; }
+
         public Object invoke( Object proxy, Method method, Object[] args )
             throws Throwable
         {

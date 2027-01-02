@@ -28,7 +28,7 @@ object WeChatRetransmitPayloadFactory {
         val appMessage = isRetransmittableAppMessage(message)
         val content = retransmitContent(message, appMessage)
         val fileName = when {
-            message.isImage() -> resolveImagePath(message, nativeMessage).orEmpty()
+            WeChatMessageTypes.isChatImage(message.type) -> resolveImagePath(message, nativeMessage).orEmpty()
             message.isVideo() || normalizedType == 62 -> resolveVideoPath(message).orEmpty()
             else -> message.imagePath.orEmpty()
         }
@@ -37,7 +37,7 @@ object WeChatRetransmitPayloadFactory {
                 if (content.isBlank()) return null
                 retransmitTypeForAppMsg(message)
             }
-            message.isText() -> {
+            WeChatMessageTypes.isChatText(message.type) -> {
                 if (content.isBlank()) return null
                 4
             }
@@ -45,7 +45,7 @@ object WeChatRetransmitPayloadFactory {
                 if (content.isBlank()) return null
                 8
             }
-            message.isImage() -> {
+            WeChatMessageTypes.isChatImage(message.type) -> {
                 if (fileName.isBlank()) return null
                 0
             }
@@ -200,7 +200,7 @@ object WeChatRetransmitPayloadFactory {
         return when {
             appMessage -> body.ifBlank { raw }
             message.isShareCard() -> body.ifBlank { raw }
-            message.isText() && message.isGroupChat() -> body.ifBlank { raw }
+            WeChatMessageTypes.isChatText(message.type) && message.isGroupChat() -> body.ifBlank { raw }
             else -> raw
         }
     }

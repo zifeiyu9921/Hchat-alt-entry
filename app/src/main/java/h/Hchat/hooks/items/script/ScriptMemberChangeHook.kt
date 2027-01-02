@@ -31,7 +31,7 @@ object ScriptMemberChangeHook {
         if (observeApi != null && observeApi.isAvailable()) {
             runCatching { observeApi.install() }
             observeApi.subscribe { message ->
-                handleObservedMessage(ScriptMessageBean(message))
+                if (message.isSystem && message.isGroupChat) handleObservedMessage(ScriptMessageBean(message))
             }
         }
         installed = true
@@ -131,7 +131,6 @@ object ScriptMemberChangeHook {
     }
 
     private fun handleObservedMessage(message: ScriptMessageBean) {
-        if (!message.isSystem() || !message.isGroupChat()) return
         val groupWxid = message.getTalker().trim()
         if (groupWxid.isEmpty()) return
         val notice = parseJoinNotice(groupWxid, message) ?: return

@@ -4,10 +4,13 @@ import android.text.TextUtils;
 
 import h.Hchat.hooks.api.model.WeChatParsedMessage;
 import h.Hchat.hooks.api.model.WeChatMessage;
+import h.Hchat.hooks.api.model.WeChatMessageTypes;
 import h.Hchat.utils.KavaReflector;
 import h.Hchat.utils.XmlValueReader;
 
 import java.lang.reflect.Field;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -15,6 +18,12 @@ import java.util.regex.Pattern;
  * 微信消息解析 API。
  */
 public final class WeChatMessageParseApi {
+    private static final Pattern MSG_SOURCE = Pattern.compile(
+            "<msgsource\\b[^>]*>(.*?)</msgsource>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    // 两种 AddMsg 布局的候选字段不同。只缓存字段定位结果，值始终从当前消息读取。
+    private final ConcurrentHashMap<Class<?>, ConcurrentHashMap<String, Optional<Field>>> fields =
+            new ConcurrentHashMap<>();
+
     public boolean isAvailable() {
         return true;
     }
@@ -30,13 +39,13 @@ public final class WeChatMessageParseApi {
         if (TextUtils.isEmpty(talker) || isInvalidUsername(talker)) return null;
         String sender = resolveSender(content, xml, from, talker);
         if (isInvalidUsername(sender)) return null;
-        String nativeUrl = getXmlParamByTag(xml, "nativeurl");
-        if (TextUtils.isEmpty(nativeUrl)) nativeUrl = getXmlParamByTag(content, "nativeurl");
-        String exclusiveRecvUser = getXmlParamByTag(xml, "exclusive_recv_username");
+        int type = resolveMessageType(addMsg, content);
+        boolean app = WeChatMessageTypes.INSTANCE.isApp(type);
+        String nativeUrl = app ? XmlValueReader.getAppMsgValue(xml, "nativeurl") : "";
+        String exclusiveRecvUser = app ? XmlValueReader.getAppMsgValue(xml, "exclusive_recv_username") : "";
         String msgSource = resolveMsgSource(addMsg, content, xml);
         boolean group = isGroupTalker(talker);
-        boolean redPacket = containsRedPacketMarker(content);
-        int type = resolveMessageType(addMsg, content);
+        boolean redPacket = app && WeChatMessage.hasRedPacketMarker(xml, nativeUrl);
         long createTime = resolveCreateTimeSeconds(addMsg);
         long msgSvrId = resolveMsgSvrId(addMsg);
         return new WeChatParsedMessage(
@@ -79,20 +88,7 @@ public final class WeChatMessageParseApi {
     }
 
     public boolean containsRedPacketMarker(String text) {
-        if (TextUtils.isEmpty(text)) return false;
-        String lower = text.toLowerCase();
-        if (lower.contains("receivehongbao")
-                || lower.contains("wxhb_personalreceive")
-                || lower.contains("/hongbao/")) {
-            return true;
-        }
-        String nativeUrl = getXmlParamByTag(text, "nativeurl").toLowerCase();
-        if (nativeUrl.contains("receivehongbao")
-                || nativeUrl.contains("wxhb")
-                || nativeUrl.contains("hongbao")) {
-            return true;
-        }
-        return "2001".equals(getXmlParamByTag(text, "type"));
+        return WeChatMessage.hasRedPacketMarker(text, XmlValueReader.getAppMsgValue(text, "nativeurl"));
     }
 
     public String normalizeUsername(String value) {
@@ -160,35 +156,37 @@ public final class WeChatMessageParseApi {
 
     private int resolveMessageType(Object addMsg, String content) {
         int typeG = readObjFieldInt(addMsg, "g");
-        int typeI = readObjFieldInt(addMsg, "i");
         if (typeG > 0) return typeG;
+        int typeI = readObjFieldInt(addMsg, "i");
         if (typeI > 0) return typeI;
         return WeChatMessage.inferType(content);
     }
 
     private long resolveCreateTimeSeconds(Object addMsg) {
-        long value = chooseUnixSeconds(readObjFieldLong(addMsg, "o"), readObjFieldLong(addMsg, "q"));
-        return value > 0 ? value : 0L;
+        long first = readObjFieldLong(addMsg, "o");
+        if (isUnixSeconds(first)) return first;
+        long second = readObjFieldLong(addMsg, "q");
+        return isUnixSeconds(second) ? second : 0L;
     }
 
     private long resolveMsgSvrId(Object addMsg) {
         long valueR = readObjFieldLong(addMsg, "r");
-        long valueU = readObjFieldLong(addMsg, "u");
         if (valueR > 100000L) return valueR;
+        long valueU = readObjFieldLong(addMsg, "u");
         if (valueU > 100000L) return valueU;
         if (valueR > 0L) return valueR;
         return Math.max(valueU, 0L);
     }
 
     private String resolveMsgSource(Object addMsg, String content, String xml) {
-        String fromXml = getXmlSection(xml, "msgsource");
-        if (TextUtils.isEmpty(fromXml)) fromXml = getXmlSection(content, "msgsource");
+        String fromXml = msgSourceSection(xml);
+        if (TextUtils.isEmpty(fromXml) && xml != content) fromXml = msgSourceSection(content);
         if (!TextUtils.isEmpty(fromXml)) return "<msgsource>" + fromXml + "</msgsource>";
         String source = readTextContainerString(addMsg, "p");
         if (!TextUtils.isEmpty(source)) return normalizeMsgSource(source);
         source = readTextContainerString(addMsg, "q");
         if (!TextUtils.isEmpty(source) && source.contains("msgsource")) return normalizeMsgSource(source);
-        for (String fieldName : new String[]{"j", "k", "l", "n", "p", "s", "t"}) {
+        for (String fieldName : new String[]{"j", "k", "l", "n", "s", "t"}) {
             String value = readTextContainerString(addMsg, fieldName);
             if (!TextUtils.isEmpty(value) && value.contains("msgsource")) return value;
         }
@@ -208,20 +206,10 @@ public final class WeChatMessageParseApi {
         return trimmed;
     }
 
-    private String getXmlSection(String xml, String tag) {
-        if (TextUtils.isEmpty(xml) || TextUtils.isEmpty(tag)) return "";
-        try {
-            Matcher section = Pattern.compile("<" + tag + "\\b[^>]*>(.*?)</" + tag + ">",
-                    Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(xml);
-            if (section.find()) return section.group(1);
-        } catch (Throwable ignored) {}
-        return "";
-    }
-
-    private long chooseUnixSeconds(long first, long second) {
-        if (isUnixSeconds(first)) return first;
-        if (isUnixSeconds(second)) return second;
-        return 0L;
+    private String msgSourceSection(String xml) {
+        if (TextUtils.isEmpty(xml) || xml.indexOf('<') < 0) return "";
+        Matcher section = MSG_SOURCE.matcher(xml);
+        return section.find() ? section.group(1) : "";
     }
 
     private boolean isUnixSeconds(long value) {
@@ -231,7 +219,10 @@ public final class WeChatMessageParseApi {
     private Object readObjField(Object obj, String fieldName) {
         if (obj == null || TextUtils.isEmpty(fieldName)) return null;
         try {
-            Field field = KavaReflector.findFieldRecursive(obj.getClass(), fieldName);
+            Class<?> type = obj.getClass();
+            Field field = fields.computeIfAbsent(type, ignored -> new ConcurrentHashMap<>())
+                    .computeIfAbsent(fieldName, name -> Optional.ofNullable(KavaReflector.findFieldRecursive(type, name)))
+                    .orElse(null);
             return field != null ? KavaReflector.readField(field, obj) : null;
         } catch (Throwable ignored) {}
         return null;

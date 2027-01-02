@@ -1,10 +1,11 @@
 package h.Hchat.hooks.items.payment.grab;
 
+import h.Hchat.hooks.core.MethodHook;
 import android.text.TextUtils;
 
 import h.Hchat.dexkit.DexFinder;
 import h.Hchat.hooks.api.core.WeChatApis;
-import h.Hchat.hooks.api.net.WeChatNetworkDispatcher;
+import h.Hchat.hooks.api.net.WeChatNetworkApi;
 import h.Hchat.hooks.api.runtime.WeChatTaskApi;
 import h.Hchat.hooks.core.HookRegistry;
 import h.Hchat.hooks.items.payment.core.RedPacketSettings;
@@ -12,16 +13,14 @@ import h.Hchat.hooks.items.payment.core.RedPacketEffectiveRule;
 import h.Hchat.hooks.items.payment.core.RedPacketState;
 import h.Hchat.hooks.items.payment.detect.RedPacketParser;
 import h.Hchat.hooks.items.payment.detect.RedPacketReflector;
-import h.Hchat.hooks.items.payment.fake.RedPacketFakePacketCompat;
 import h.Hchat.utils.HLog;
 import h.Hchat.utils.KavaReflector;
+import h.Hchat.utils.XmlValueReader;
 
 import java.util.HashMap;
 import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 
-import de.robv.android.xposed.XC_MethodHook;
 
 /**
  * 静默抢红包链路。
@@ -42,7 +41,7 @@ public class RedPacketSilentHandler {
     }
 
     public interface NotifyCallback {
-        void onReceived(String amount, String talker, String nativeUrl, String sendId, Object jsonObj);
+        void onReceived(String amount, String talker, String nativeUrl);
     }
 
     public interface FailureCallback {
@@ -52,7 +51,7 @@ public class RedPacketSilentHandler {
     private final DexFinder dexFinder;
     private final RedPacketSettings settings;
     private final RedPacketState state;
-    private final WeChatNetworkDispatcher networkDispatcher;
+    private final WeChatNetworkApi networkApi;
     private final StatsCallback statsCallback;
     private final NotifyCallback notifyCallback;
     private final FailureCallback failureCallback;
@@ -67,7 +66,7 @@ public class RedPacketSilentHandler {
             DexFinder dexFinder,
             RedPacketSettings settings,
             RedPacketState state,
-            WeChatNetworkDispatcher networkDispatcher,
+            WeChatNetworkApi networkApi,
             StatsCallback statsCallback,
             NotifyCallback notifyCallback,
             FailureCallback failureCallback,
@@ -76,7 +75,7 @@ public class RedPacketSilentHandler {
         this.dexFinder = dexFinder;
         this.settings = settings;
         this.state = state;
-        this.networkDispatcher = networkDispatcher;
+        this.networkApi = networkApi;
         this.statsCallback = statsCallback;
         this.notifyCallback = notifyCallback;
         this.failureCallback = failureCallback;
@@ -88,12 +87,6 @@ public class RedPacketSilentHandler {
     }
 
     private void tryReceiveInternal(String content, String talker, String nativeUrl, int attempt) {
-        log("trySilentReceive 开始, mode=" + settings.getInt(RedPacketSettings.KEY_GRAB_MODE, RedPacketSettings.DEFAULT_GRAB_MODE)
-                + " recvClass=" + (dexFinder.receiveLuckyMoneyClass != null)
-                + " openClass=" + (dexFinder.openLuckyMoneyClass != null)
-                + " dispatcher=" + networkDispatcher.hasDispatcherInstance()
-                + " method=" + networkDispatcher.hasDispatcherMethod());
-
         if (!isSilentPacketEnabled(nativeUrl)) {
             log("  放弃: silentGrabEnabled=false");
             cleanup(RedPacketState.redPacketId(nativeUrl));
@@ -133,9 +126,8 @@ public class RedPacketSilentHandler {
 
             int msgType = RedPacketParser.safeParseInt(RedPacketParser.getNativeUrlParam(nativeUrl, "msgtype"), 1);
             int channelId = RedPacketParser.safeParseInt(RedPacketParser.getNativeUrlParam(nativeUrl, "channelid"), 1);
-            String headImg = RedPacketParser.getXmlParamByTag(content, "headimgurl");
-            String nickName = RedPacketParser.getXmlParamByTag(content, "sendertitle");
-            String requestNativeUrl = normalizeFakePacketNativeUrl(nativeUrl, talker);
+            String headImg = XmlValueReader.getAppMsgValue(content, "headimgurl");
+            String nickName = XmlValueReader.getAppMsgValue(content, "sendertitle");
             // 企业微信红包的 sceneid 在不同版本/入口不一定固定为 1005。
             boolean useUnion = RedPacketParser.getLuckyMoneySceneId(content, talker, nativeUrl) == 1005
                     || RedPacketParser.isUnionLuckyMoney(content, talker, nativeUrl);
@@ -152,7 +144,6 @@ public class RedPacketSilentHandler {
             info.put("sendid", sendId);
             info.put("content", content != null ? content : "");
             info.put("nativeurl", nativeUrl);
-            info.put("requestNativeUrl", requestNativeUrl);
             info.put("talker", talker);
             info.put("msgtype", msgType);
             info.put("channelid", channelId);
@@ -166,17 +157,15 @@ public class RedPacketSilentHandler {
 
             int sentCount = 0;
             if (useUnion) {
-                Object[] args = {msgType, channelId, sendId, requestNativeUrl, 1, "v1.0"};
+                Object[] args = {msgType, channelId, sendId, nativeUrl, 1, "v1.0"};
                 Object request = newReceiveRequest(dexFinder.receiveLuckyMoneyUnionClass,
                         dexFinder.unionReceiveCtor, args);
-                if (request != null && sendReceiveRequest(request, info, talker)) sentCount++;
-            } else {
-                for (String requestTalker : buildGroupNameCandidates(talker, nativeUrl)) {
-                    Object[] args = {msgType, channelId, sendId, requestNativeUrl, 1, "v1.0", requestTalker};
-                    Object request = newReceiveRequest(dexFinder.receiveLuckyMoneyClass,
-                            dexFinder.receiveCtor, args);
-                    if (request != null && sendReceiveRequest(request, info, requestTalker)) sentCount++;
-                }
+                if (request != null && sendReceiveRequest(request, info, talker, attempt)) sentCount++;
+            } else if (!TextUtils.isEmpty(talker)) {
+                Object[] args = {msgType, channelId, sendId, nativeUrl, 1, "v1.0", talker};
+                Object request = newReceiveRequest(dexFinder.receiveLuckyMoneyClass,
+                        dexFinder.receiveCtor, args);
+                if (request != null && sendReceiveRequest(request, info, talker, attempt)) sentCount++;
             }
 
             if (sentCount <= 0) {
@@ -217,49 +206,17 @@ public class RedPacketSilentHandler {
         return request;
     }
 
-    private boolean sendReceiveRequest(Object request, Map<String, Object> info, String requestTalker) {
+    private boolean sendReceiveRequest(Object request, Map<String, Object> info,
+                                       String requestTalker, int attempt) {
         Map<String, Object> requestInfo = new HashMap<>(info);
         requestInfo.put("requestTalker", requestTalker);
         state.silentReceiveRequestInfoMap.put(request, requestInfo);
-        if (networkDispatcher.send(request)) return true;
-        log("  sendNetworkRequest 失败!");
+        if (networkApi != null && networkApi.sendRequest(request)) return true;
         state.silentReceiveRequestInfoMap.remove(request);
+        log("收红包入队失败: request=" + request.getClass().getName()
+                + " 次数=" + (attempt + 1) + "/" + (MAX_RECEIVE_RETRY + 1)
+                + " 网络API=" + (networkApi != null));
         return false;
-    }
-
-    private List<String> buildGroupNameCandidates(String talker, String nativeUrl) {
-        List<String> result = new ArrayList<>();
-        if (!TextUtils.isEmpty(talker)) result.add(talker);
-        if (!settings.getBoolean(RedPacketSettings.KEY_FAKE_PACKET_RECEIVE_ENABLE, false)
-                || !isNormalChatroomUsername(talker)) {
-            return result;
-        }
-        String duplicated = RedPacketFakePacketCompat.duplicateAt(talker);
-        RedPacketFakePacketCompat.rememberGroupFix(talker, duplicated);
-        addCandidate(result, duplicated);
-        String doubledSuffix = talker + "@chatroom";
-        RedPacketFakePacketCompat.rememberGroupFix(talker, doubledSuffix);
-        addCandidate(result, doubledSuffix);
-        String sender = RedPacketParser.getNativeUrlParam(nativeUrl, "sendusername");
-        if (!TextUtils.isEmpty(sender)) {
-            String senderSuffix = talker + sender + "@chatroom";
-            RedPacketFakePacketCompat.rememberGroupFix(talker, senderSuffix);
-            addCandidate(result, senderSuffix);
-        }
-        return result;
-    }
-
-    private boolean isNormalChatroomUsername(String value) {
-        return RedPacketFakePacketCompat.isNormalChatroomUsername(value);
-    }
-
-    private void addCandidate(List<String> list, String value) {
-        if (!TextUtils.isEmpty(value) && !list.contains(value)) list.add(value);
-    }
-
-    private String normalizeFakePacketNativeUrl(String nativeUrl, String talker) {
-        if (!settings.getBoolean(RedPacketSettings.KEY_FAKE_PACKET_RECEIVE_ENABLE, false)) return nativeUrl;
-        return RedPacketFakePacketCompat.normalizeNativeUrl(nativeUrl, talker);
     }
 
     public void hookReceiveCallback() {
@@ -282,7 +239,7 @@ public class RedPacketSilentHandler {
             }
             if (onGYNetEnd == null) return false;
 
-            HookRegistry.get().hook(onGYNetEnd, new XC_MethodHook() {
+            HookRegistry.get().hook(onGYNetEnd, new MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     if (!settings.isEnabled()) return;
@@ -320,8 +277,7 @@ public class RedPacketSilentHandler {
                         state.silentReceivingSet.remove(sendId);
                         cancelTask(receiveTimeoutKey(sendId));
 
-                        String requestNativeUrl = (String) info.get("requestNativeUrl");
-                        if (TextUtils.isEmpty(requestNativeUrl)) requestNativeUrl = (String) info.get("nativeurl");
+                        String requestNativeUrl = (String) info.get("nativeurl");
                         String requestTalker = (String) info.get("requestTalker");
                         if (TextUtils.isEmpty(requestTalker)) requestTalker = (String) info.get("talker");
                         boolean useUnionOpen = Boolean.TRUE.equals(info.get("isUnion"));
@@ -398,7 +354,6 @@ public class RedPacketSilentHandler {
                             log("拆红包请求已发送: " + sendId);
                             scheduleOpenTimeout(sendId);
                         } else {
-                            log("拆红包发包失败: " + sendId);
                             if (!retryOpenLater(info, sendId, "拆红包发包失败")) {
                                 notifyFailure(info, sendId, "拆红包发包失败");
                                 cleanup(sendId);
@@ -437,7 +392,7 @@ public class RedPacketSilentHandler {
             }
             if (onGYNetEnd == null) return false;
 
-            HookRegistry.get().hook(onGYNetEnd, new XC_MethodHook() {
+            HookRegistry.get().hook(onGYNetEnd, new MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (!settings.isEnabled()) return;
@@ -490,7 +445,7 @@ public class RedPacketSilentHandler {
 
                         log("拆红包完成: sendid=" + sendId + " amount=" + amount + " talker=" + talker);
 
-                        // 通知、回复模板和祝福语先读取本红包快照，完成后只保留轻量去重ID。
+                        // 通知和回复模板先读取本红包快照，完成后只保留轻量去重ID。
                         try {
                             String nativeUrl = info != null ? (String) info.get("nativeurl") : null;
                             if (!TextUtils.isEmpty(nativeUrl) && statsCallback != null) {
@@ -500,9 +455,7 @@ public class RedPacketSilentHandler {
                                 notifyCallback.onReceived(
                                         amount,
                                         talker != null ? talker : "",
-                                        nativeUrl,
-                                        sendId,
-                                        jsonObj);
+                                        nativeUrl);
                             }
                         } finally {
                             cleanup(sendId);
@@ -534,8 +487,10 @@ public class RedPacketSilentHandler {
 
     private boolean sendOpenRequest(Object request, String sendId) {
         state.silentOpenRequestSendIdMap.put(request, sendId);
-        if (networkDispatcher.send(request)) return true;
+        if (networkApi != null && networkApi.sendRequest(request)) return true;
         state.silentOpenRequestSendIdMap.remove(request);
+        log("拆红包入队失败: request=" + request.getClass().getName()
+                + " 次数=" + (state.silentOpenRetryMap.getOrDefault(sendId, 0) + 1) + "/" + (MAX_OPEN_RETRY + 1));
         return false;
     }
 

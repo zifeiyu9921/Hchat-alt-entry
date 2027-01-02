@@ -9,7 +9,8 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
-import de.robv.android.xposed.XC_MethodHook
+import h.Hchat.hooks.core.MethodHook
+import io.github.libxposed.api.XposedInterface.HookHandle
 import h.Hchat.event.Events
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.BaseFeature
@@ -72,7 +73,7 @@ private class FloatingChatFooterRuntime(
         WeakHashMap<View, FloatingChatFooterController>()
     )
     private val contextMenuController = FloatingContextMenuController(context, prefs, logger)
-    private val hooks = ArrayList<XC_MethodHook.Unhook>()
+    private val hooks = ArrayList<HookHandle>()
 
     @Volatile
     private var active = true
@@ -194,12 +195,12 @@ private class FloatingChatFooterRuntime(
             String::class.java
         )?.takeIf { !it.declaringClass.name.startsWith("android.") }
 
-        val installedHooks = ArrayList<XC_MethodHook.Unhook>(3)
+        val installedHooks = ArrayList<HookHandle>(3)
         return try {
             installedHooks.add(
                 HookRegistry.get().hook(
                     attachMethod,
-                    object : XC_MethodHook() {
+                    object : MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam) {
                             val footer = param.thisObject as? View ?: return
                             if (!chatFooterClass.isInstance(footer)) return
@@ -212,7 +213,7 @@ private class FloatingChatFooterRuntime(
                 installedHooks.add(
                     HookRegistry.get().hook(
                         detachMethod,
-                        object : XC_MethodHook() {
+                        object : MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam) {
                                 val footer = param.thisObject as? View ?: return
                                 if (!chatFooterClass.isInstance(footer)) return
@@ -226,7 +227,7 @@ private class FloatingChatFooterRuntime(
                 installedHooks.add(
                     HookRegistry.get().hook(
                         setUserNameMethod,
-                        object : XC_MethodHook() {
+                        object : MethodHook() {
                             override fun afterHookedMethod(param: MethodHookParam) {
                                 val footer = param.thisObject as? View ?: return
                                 if (!chatFooterClass.isInstance(footer)) return
@@ -248,7 +249,7 @@ private class FloatingChatFooterRuntime(
         }
     }
 
-    private fun installNavBarLockHook(out: MutableList<XC_MethodHook.Unhook>) {
+    private fun installNavBarLockHook(out: MutableList<HookHandle>) {
         val phoneWindowClass = KavaReflector.loadClass("com.android.internal.policy.PhoneWindow", context.hostClassLoader())
             ?: Window::class.java
         val setNavColor = KavaReflector.findMethodRecursive(
@@ -260,7 +261,7 @@ private class FloatingChatFooterRuntime(
             out.add(
                 HookRegistry.get().hook(
                     setNavColor,
-                    object : XC_MethodHook() {
+                    object : MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             if (ChatNavBarColorLock.isApplyingInternal()) return
                             val win = param.thisObject as? Window ?: return

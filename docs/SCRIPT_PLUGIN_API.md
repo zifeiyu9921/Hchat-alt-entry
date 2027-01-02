@@ -116,9 +116,8 @@ process=main
 | `Method` | `java.lang.reflect.Method` | Java 反射方法。 |
 | `Constructor` | `java.lang.reflect.Constructor` | Java 反射构造函数。 |
 | `Member` | `java.lang.reflect.Member` | 反射成员基类。 |
-| `XposedBridge` | `de.robv.android.xposed.XposedBridge` | Xposed 原生接口。 |
-| `XposedHelpers` | `de.robv.android.xposed.XposedHelpers` | Xposed 辅助接口。 |
-| `XC_MethodHook` | `de.robv.android.xposed.XC_MethodHook` | Xposed Hook 回调类。 |
+| `XposedInterface` | `io.github.libxposed.api.XposedInterface` | Hook 接口类型，脚本不获得框架实例。 |
+| `MethodHook` | `h.Hchat.hooks.core.MethodHook` | Hchat Hook 封装，回调参数为 `MethodHook.MethodHookParam`。 |
 | `WeChatApis` | `h.Hchat.hooks.api.core.WeChatApis` | Hchat 内部微信 API 入口，进阶用法。普通插件优先使用本文档里的 WA 风格函数。 |
 | `KavaReflector` | `h.Hchat.utils.KavaReflector` | Hchat 反射封装，进阶用法。 |
 | `DexKitBridge` | `org.luckypray.dexkit.DexKitBridge` | DexKit 原始桥接类，进阶用法。 |
@@ -141,8 +140,8 @@ process=main
 | `dexKitBridge` | DexKit 原始桥接对象。 |
 | `dexFinder` | Hchat DexFinder 实例。 |
 | `dexBridgeHolder` | DexKit 持有器。 |
-| `XposedBridgeClass` / `XposedHelpersClass` / `XC_MethodHookClass` | 对应 Xposed 类对象。 |
-| `WeChatApisClass` / `KavaReflectorClass` | 对应 Hchat 内部类对象。 |
+| `XposedInterfaceClass` / `MethodHookClass` / `KavaReflectorClass` | 分别是 `XposedInterface`、`MethodHook`、`KavaReflector` 的 `Class` 对象，不是实例。 |
+| `WeChatApisClass` | `WeChatApis` 的类对象。 |
 | `DexKitBridgeClass` / `DexFinderClass` / `DexBridgeHolderClass` | 对应 DexKit 相关类对象。 |
 | `FieldClass` / `MethodClass` / `ConstructorClass` | 对应 Java 反射类对象。 |
 | `ScriptAudioBridgeClass` / `SilkCodecClass` / `AacCodecClass` / `ConversionClass` | 对应音频桥和编解码类对象。 |
@@ -151,6 +150,7 @@ process=main
 注意事项：
 
 - 只要上表已经列出，就不要再手动导入，避免 WA 旧插件迁移时因为类名或包名不同导致加载失败。
+- 旧插件可沿用下文列出的 Xposed 类名和回调。新插件优先使用全局 Hook 和反射函数。
 - Hchat 已兼容 `me.hd.wauxv.data.bean.info.FriendInfo` 和 `me.hd.wauxv.data.bean.info.GroupInfo`。旧 WA 插件如果强转这两个类型，`getFriendList()` 和 `getGroupList()` 可以直接使用。
 - Hchat 已内置 `com.alibaba.fastjson2:fastjson2`，旧插件可以继续使用 `JSON`、`JSONObject`、`JSONArray`、`JSONPath` 等 fastjson2 写法。
 - 脚本里自定义 `class Foo { ... }` 且没有显式构造函数时，Hchat 会自动补一个空构造，兼容 `new Foo()` 这类旧 WA 插件写法。
@@ -464,6 +464,7 @@ boolean onLongClickSendBtn(String text) {
 补充说明：
 
 - Hchat 的脚本普通消息监听只订阅微信 `message` 数据库变化，不再使用 PB/AddMsg 实时层作为 `onHandleMsg` 来源。
+- 屏蔽消息命中的收件仍由微信保存，普通消息及媒体下载回调会跳过这些收件。解除屏蔽只恢复显示，不补发 onHandleMsg 或媒体回调。主动查询历史消息仍读取微信原始记录。
 - 数据库层回调可能比 PB 实时层略晚，但字段更稳定，`getMsgId()` 通常可直接拿到本地消息 ID，适合引用回复、去重和记录消息。
 - Hchat 会在调用插件前做短窗口去重；`getMsgId()` 命中时会使用较长窗口，防止同一条 DB 消息 insert/update 分两次触发。
 - `getMsgSvrId()` 和内容去重仍保留 1 秒窗口；内容窗口会使用归一化后的会话、发送者、类型、内容等信息，群聊里 `wxid:\n内容` 这种前缀差异也会归一化处理。
@@ -528,9 +529,9 @@ Hchat 传给 `onHandleMsg(...)` 的消息对象兼容 `me.hd.wauxv.data.bean.Msg
 | `isApp()` | 是否应用消息。 |
 | `isAppMsg()` | 是否应用消息，等同于 `isApp()`。 |
 | `isSystem()` | 是否系统消息。 |
-| `isRedPacket()` | 是否红包消息。 |
+| `isRedPacket()` | 当前 AppMsg 是否为红包。普通文字和引用中的红包内容会被忽略。 |
 | `isRedBag()` | 是否红包消息，等同于 `isRedPacket()`。 |
-| `isTransfer()` | 是否转账消息。 |
+| `isTransfer()` | 当前 AppMsg 是否为转账。`getTransferMsg()` 仅读取当前消息的转账字段。 |
 | `isQuote()` | 是否引用消息。 |
 | `isFile()` | 是否文件消息。 |
 | `isLink()` | 是否链接消息。 |
@@ -539,7 +540,7 @@ Hchat 传给 `onHandleMsg(...)` 的消息对象兼容 `me.hd.wauxv.data.bean.Msg
 | `isShareCard()` | 是否名片消息。 |
 | `isPat()` | 是否拍一拍消息。 |
 | `isRecalled()` | 是否撤回消息。 |
-| `isVoip()` | 是否通话消息。 |
+| `isVoip()` | 是否通话记录，识别外层类型 `50/53/1000052/1000053`。AppMsg 子类型 `53` 按接龙处理。 |
 | `isVoipVoice()` | 是否语音通话。 |
 | `isVoipVideo()` | 是否视频通话。 |
 | `isAtMe()` | 是否单独 @ 我；@ 全体和群公告全体不会同时返回 true。 |
@@ -782,9 +783,9 @@ void onNewFriend(String wxid, String ticket, int scene) {
 | `getContactLabelListInfo()` | 返回联系人标签 `Map` 列表，适合批量读取和搜索。 |
 | `getContactByLabelId(String labelId)` | 通过标签 ID 返回联系人 wxid 列表。 |
 | `getContactByLabelName(String labelName)` | 通过标签名称返回联系人 wxid 列表。 |
-| `addContactLabel(String labelName)` | Hchat 便利接口：增加联系人标签，返回标签 ID；同名标签已存在时返回已有 ID。 |
-| `modifyContactLabelList(String username, String labelName)` | 修改好友标签为单个标签。 |
-| `modifyContactLabelList(String username, List<String> labelNames)` | 修改好友标签为多个标签；传空列表会清空标签。 |
+| `addContactLabel(String labelName)` | 同名正式标签已存在时返回已有 ID，新建标签请求提交后返回预估 ID。 |
+| `modifyContactLabelList(String username, String labelName)` | 为好友追加一个已同步的标签。 |
+| `modifyContactLabelList(String username, List<String> labelNames)` | 为好友追加多个已同步的标签，传空列表会清空标签。 |
 | `verifyUser(String wxid, String ticket, int scene)` | 通过好友申请。来自 `onNewFriend(...)` 的真实联系人 ID 会自动映射回微信验证用户名。 |
 | `verifyUser(String wxid, String ticket, int scene, int privacy)` | 通过好友申请，并传入隐私参数。来自 `onNewFriend(...)` 的真实联系人 ID 会自动映射回微信验证用户名。 |
 | `addChatroomMember(String chatroomId, String addMember)` | 添加群成员。 |
@@ -837,8 +838,7 @@ void onLoad() {
         return;
     }
     hookBefore(method, new Consumer() {
-        public void accept(Object value) {
-            XC_MethodHook.MethodHookParam param = (XC_MethodHook.MethodHookParam) value;
+        public void accept(Object param) {
             // 只处理已逆向确认的参数和返回值。
         }
     });
@@ -1069,8 +1069,8 @@ modifyContactLabelList("wxid_xxx", names);
 - 旧代码写了 `List<FriendInfo>` 或 `List<GroupInfo>` 时可以继续使用；如果只想减少强类型依赖，也可以写成 `Object` 或不写类型。
 - 批量读取好友、群聊、群成员时，优先使用 `getFriendListInfo()`、`getGroupListInfo()`、`getGroupMemberListInfo(String groupWxid)`，速度比逐个对象反射字段更快。
 - 批量读取标签时，优先使用 `getContactLabelListInfo()`；需要 WA 同款对象写法时使用 `getContactLabelList()`。
-- `addContactLabel(String labelName)` 是 Hchat 额外便利接口，不是 WA 公开文档里的同款接口；返回空字符串表示创建失败。底层优先走微信原生 `addcontactlabel` 网络场景，不再只靠本地数据库插入。
-- `modifyContactLabelList(...)` 按 WA 同款签名提供；只匹配已经存在的标签名，不存在的标签会被跳过。传入的标签会替换该好友原来的整组标签。底层会先调用微信原生标签存储把标签名解析成微信内部同款的 `contactLabelIds` 字符串，再走 `modifycontactlabellist` 网络场景并同步本地联系人表，避免自己手拼标签串导致微信侧不生效。
+- `addContactLabel(String labelName)` 是 Hchat 提供的便利接口。名称已存在时返回正式标签 ID，新建请求提交后返回预估 ID，空字符串表示失败。新标签需等微信完成同步后才能分配给好友。
+- `modifyContactLabelList(...)` 按名称追加标签，保留好友已有的有效标签。传入空列表可以清空标签。读取不到本地联系人或任一名称尚无正式标签 ID 时，会停止本次提交。自动同意功能会等待联系人和标签同步，直接调用脚本接口时需自行确认时机。
 - `getFriendListInfo()` 读取字段用 `friend.get("wxid")`、`friend.get("displayName")`、`friend.get("remarkName")`、`friend.get("nickname")`。
 - `getGroupListInfo()` 读取字段用 `group.get("roomId")`、`group.get("name")`、`group.get("remarkName")`、`group.get("displayName")`、`group.get("memberCount")`、`group.get("memberList")`。
 - `getGroupMemberListInfo(groupWxid)` 读取字段用 `member.get("wxid")`、`member.get("displayName")`、`member.get("groupNick")`、`member.get("remarkName")`、`member.get("nickname")`。
@@ -1948,6 +1948,7 @@ log("duration = " + duration + " ms");
 - `mp3ToSilk` 和 `silkToMp3` 提供了 WA 同款双参数重载，默认采样率是 `24000Hz`；Silk 相关接口会把不支持的采样率自动归一到 `24000Hz`；可识别源格式会自动使用真实采样率：AAC/M4A/MP4 以 `MediaCodec` 实际输出 PCM 采样率为准，MP3/FLAC/OGG 优先读媒体元数据，WAV 读文件头；AAC/M4A/MP4 转 Silk 会把中间 PCM 重采样到目标 Silk 采样率，避免 HE-AAC/SBR 等文件因容器采样率和解码输出采样率不一致而变速变调。只有裸 PCM 输入因为没有头信息，仍必须依赖脚本传入的 `sampleRate/pcmHz/channels`。
 - `getAudioInfo` 返回 `Map`，至少包含 `sampleRate` 和 `channelCount`。
 - `getDuration` 和 `getDurationLimited` 返回毫秒。
+- 原生解码器返回异常时长时，自动改用 Android 媒体元数据读取时长。两种方式都失败时返回 `0`。
 - `getErrorMessage` 用于把返回的负数错误码转成可读文本。
 - Hchat 默认调用本地接管后的 `Silk-Codec-Android` native 方法；上游只支持 Ogg Vorbis，因此检测到首个 Ogg 识别包为 `OpusHead` 时，会改用 Android `MediaExtractor + MediaCodec` 解码 Ogg Opus，再复用 PCM 重采样和 Silk 编码。Opus 解码失败仍返回 OGG 错误码。Silk 相关接口只接受 `8000/12000/16000/24000`，不支持的采样率按 `24000` 处理；可识别源格式会自动使用真实采样率，只有裸 PCM 输入依赖脚本传入的 `sampleRate/pcmHz/channels`；`autoToSilk`、`autoToPcm`、`autoToAac`、`autoToM4a`、`autoAacToSilk` 和 `startTransform` 都走 `ScriptAudioBridge` 的统一分发。
 - 插件处理 OGG 时必须调用上述全局方法或 `audio/audioBridge`；`SilkCodecClass` 和脚本自行 `new SilkCodec()` 暴露的是原始上游类，其 OGG 方法仍只支持 Vorbis，不包含 Hchat 的 Opus 兼容分发。
@@ -1985,7 +1986,15 @@ startTransform(7, pluginDir + "/a.mp3", cacheDir + "/a.aac", 44100, new java.uti
 | `hookBefore(Member member, Consumer callback)` | 前置 Hook。目标方法执行前调用 `callback`。 |
 | `hookAfter(Member member, Consumer callback)` | 后置 Hook。目标方法执行后调用 `callback`。 |
 | `hookReplace(Member member, Function callback)` | 替换 Hook。使用 `callback` 的返回值作为原方法返回值。 |
-| `unhook(Object handle)` | 取消某个 Hook。 |
+| `hookBefore(Member member, int priority, Consumer callback)` | 按指定优先级注册前置回调。 |
+| `hookAfter(Member member, int priority, Consumer callback)` | 按指定优先级注册后置回调。 |
+| `hookReplace(Member member, int priority, Function callback)` | 按指定优先级注册替换回调。 |
+| `hookIntercept(Member member, Function callback)` | 拦截一次方法或构造器调用，返回单个句柄。 |
+| `hookAllMethods(Class owner, String name, Function callback)` | 拦截本类声明的所有同名非抽象方法，返回句柄集合 `Set`。 |
+| `hookAllConstructors(Class owner, Function callback)` | 拦截本类声明的全部构造器，返回句柄集合 `Set`。 |
+| `invokeOrigin(Member member, Object receiver, Object[] args)` | 通过 API 102 的 `ORIGIN` 调用原始方法。静态方法和构造器传 `null` 作为接收者。构造器返回新实例。 |
+| `deoptimize(Member member)` | 对指定方法或构造器请求取消编译优化，返回框架的布尔结果。 |
+| `unhook(Object handle)` | 解除本插件的单个句柄或整组句柄。 |
 
 参数说明：
 
@@ -1993,10 +2002,17 @@ startTransform(7, pluginDir + "/a.mp3", cacheDir + "/a.aac", 44100, new java.uti
 | --- | --- |
 | `className` | 完整类名，例如 `com.tencent.mm.ui.LauncherUI`。 |
 | `member` | `Method` 或 `Constructor`。 |
-| `callback` | 回调对象。Hook 参数运行时实际对象是 `XC_MethodHook.MethodHookParam`。脚本加载前会把 `MethodHookParam` 类型声明兼容为 `Object`，运行时回调参数仍是原始 `XC_MethodHook.MethodHookParam`。 |
-| `handle` | `hookBefore/hookAfter/hookReplace` 返回的 Hook 句柄。 |
+| `callback` | 前置和后置回调用 `Consumer.accept(Object param)`；替换回调用 `Function.apply(Object param)` 并返回替代结果。三者收到的 `param` 都是 `MethodHook.MethodHookParam`，无需强转。 |
+| `handle` | `hookBefore`、`hookAfter`、`hookReplace` 在 BeanShell 中的返回类型仍为 `Object`，实际句柄为 `XposedInterface.HookHandle`。手动释放时调用 `unhook(handle)`。 |
 
-通过这些接口注册的 Hook 会在插件关闭、重载或加载失败时自动清理，并同步从模块全局 Hook 注册表释放句柄。插件自行保存的句柄、对象以及直接调用 Xposed API 注册的 Hook 仍需插件自行管理。
+`param` 提供以下字段和方法：
+
+- `method`、`thisObject`、`args`：目标成员、调用对象和参数数组。
+- `getResult()`、`setResult(value)` 读取或设置结果。`getResultOrThrowable()` 在有异常时抛出原异常，其余情况返回结果。
+- `hasThrowable()`、`getThrowable()` / `setThrowable(error)`：判断是否有异常、读取或设置异常。
+- `getObjectExtra(key)` / `setObjectExtra(key, value)`：按键读取或设置本次调用的附加数据。
+
+通过这些接口注册的 Hook 会在插件关闭、重载或加载失败时自动清理，并同步从模块全局 Hook 注册表释放句柄。插件自行保存的引用仍需自行清理。
 
 示例：
 
@@ -2004,14 +2020,42 @@ startTransform(7, pluginDir + "/a.mp3", cacheDir + "/a.aac", 44100, new java.uti
 Class clazz = findClass("com.tencent.mm.ui.LauncherUI");
 Method method = clazz.getDeclaredMethod("onResume", new Class[0]);
 
-Object handle = hookAfter(method, new java.util.function.Consumer() {
+Object handle = hookAfter(method, new Consumer() {
     public void accept(Object param) {
-        log("onResume");
+        log(param.method.getName());
     }
 });
 
-unhook(handle);
+void onUnload() {
+    if (handle != null) {
+        unhook(handle);
+        handle = null;
+    }
+}
 ```
+
+### API 102 链式回调
+
+`hookIntercept`、`hookAllMethods` 和 `hookAllConstructors` 支持在最后一个回调参数前传入 `int priority`。省略时使用 `XposedInterface.PRIORITY_DEFAULT`。优先级越高越早进入，后置逻辑按相反顺序退出。批量注册中途失败会撤销本次已经安装的句柄。
+
+`Function.apply(Object chain)` 收到当前线程的 `XposedInterface.Chain`。用 `getExecutable()`、`getThisObject()` 和 `getArgs()` 读成员、接收者与只读参数列表。直接返回值可提前结束调用。继续执行时调用一次 `chain.proceed()`，改参时传入新的 `Object[]`。仅在回调期间使用该对象，下游抛错时直接传播，避免重试造成重复调用。
+
+```java
+Object handle = hookIntercept(method, 80, new Function() {
+    public Object apply(Object chain) throws Throwable {
+        log(chain.getExecutable().getName());
+        return chain.proceed();
+    }
+});
+```
+
+### 旧版 Xposed 脚本兼容范围
+
+兼容的 BeanShell 脚本可以继续使用 `de.robv.android.xposed` 包中的 `XposedBridge`、`XposedHelpers`、`XC_MethodHook` 和 `XC_MethodReplacement`。四个简名和对应的 `XposedBridgeClass`、`XposedHelpersClass`、`XC_MethodHookClass`、`XC_MethodReplacementClass` 已注入。兼容在当前解释器内生效，覆盖主脚本、`loadJava`、`eval` 和同一解释器执行的脚本快照。插件源文件保留原文。依赖旧框架二进制链接的 DEX、JAR、原生库或通过 `Class.forName` 查找旧框架的代码仍需适配。
+
+- `XposedBridge` 支持 `hookMethod`、`hookAllMethods`、`hookAllConstructors`、`unhookMethod`、`invokeOriginalMethod`、`deoptimizeMethod` 和 `log`。注册返回 `XC_MethodHook.Unhook` 或其集合，单个句柄支持 `getHookedMethod()`、`getCallback()` 和 `unhook()`。
+- `XC_MethodHook` 支持带可选优先级的匿名回调、`beforeHookedMethod` 和 `afterHookedMethod`。`MethodHookParam` 与 `XC_MethodHook.MethodHookParam` 映射到模块回调参数，可直接强转。前后置共用一次调用的附加数据。`XC_MethodReplacement` 支持匿名 `replaceHookedMethod`、`returnConstant` 和 `DO_NOTHING`。
+- `XposedHelpers` 支持 `findClass`、`findMethodExact`、`findConstructorExact`、`findField` 及相应的 `IfExists` 形式，支持 `findAndHookMethod`、`findAndHookConstructor`、`callMethod`、`callStaticMethod` 和 `newInstance`。字段读写支持实例和静态的对象字段与八种基本类型，例如 `getObjectField`、`setIntField` 和 `getStaticBooleanField`。
 
 ## DexKit
 

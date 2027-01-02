@@ -757,26 +757,37 @@ internal object ConversationGroupQuickDialog {
         owner.install(root)
         owner.attach()
         lateinit var compose: ComposeView
-        val closeDialog: () -> Unit = close@{
-            if (!closed.compareAndSet(false, true)) return@close
+        fun closeDialogInternal(deferViewRemoval: Boolean) {
+            if (!closed.compareAndSet(false, true)) return
             val cleanup: () -> Unit = {
                 runCatching { compose.disposeComposition() }
-                runCatching { (root.parent as? ViewGroup)?.removeView(root) }
                 root.tag = null
+                root.visibility = View.GONE
                 runCatching { owner.clear(root) }
                 runCatching { owner.clear(compose) }
                 runCatching { owner.clear(decor) }
                 runCatching { owner.destroy() }
+                runCatching { root.removeAllViews() }
+                val removeRoot = {
+                    runCatching { (root.parent as? ViewGroup)?.removeView(root) }
+                    Unit
+                }
+                if (deferViewRemoval) {
+                    Handler(Looper.getMainLooper()).post(removeRoot)
+                } else {
+                    removeRoot()
+                }
                 active.remove(activity)
             }
             if (Looper.myLooper() == Looper.getMainLooper()) cleanup()
             else activity.runOnUiThread(cleanup)
         }
+        val closeDialog: () -> Unit = { closeDialogInternal(deferViewRemoval = false) }
         root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(view: View) = Unit
 
             override fun onViewDetachedFromWindow(view: View) {
-                closeDialog()
+                closeDialogInternal(deferViewRemoval = true)
             }
         })
         compose = ComposeView(activity).apply {

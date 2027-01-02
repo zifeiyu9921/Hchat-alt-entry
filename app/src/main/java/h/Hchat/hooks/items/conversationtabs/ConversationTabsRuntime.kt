@@ -55,7 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
-import de.robv.android.xposed.XC_MethodHook
+import h.Hchat.hooks.core.MethodHook
+import io.github.libxposed.api.XposedInterface.HookHandle
 import h.Hchat.hooks.api.conversation.WeChatConversationChangeApi
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.DexInstallScheduler
@@ -122,10 +123,16 @@ internal object ConversationTabsRuntime {
     private val bitmaps = object : LruCache<String, Bitmap>(2 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
+
+    fun clearBitmapCache() {
+        synchronized(reloadLock) {
+            bitmaps.evictAll()
+        }
+    }
     @Volatile private var context: FeatureContext? = null
     private var hookedMainUi: Class<*>? = null
     private val hookedListGuardClasses = HashSet<Class<*>>()
-    private val listGuardHooks = ArrayList<XC_MethodHook.Unhook>()
+    private val listGuardHooks = ArrayList<HookHandle>()
     @Volatile private var globalTabSwitchGuardUntilMs: Long = 0L
     private val rvGetLayoutManagerCache = WeakHashMap<Class<*>, Method>()
     private val rvFindFirstVisibleCache = WeakHashMap<Class<*>, Method>()
@@ -230,9 +237,9 @@ internal object ConversationTabsRuntime {
             HLog.e("$TAG 未找到 MainUI 的唯一 MainUIView 字段，标签分组未安装")
             return false
         }
-        val hooks = arrayListOf<XC_MethodHook.Unhook>()
+        val hooks = arrayListOf<HookHandle>()
         return runCatching {
-            hooks += HookRegistry.get().hook(layout, object : XC_MethodHook() {
+            hooks += HookRegistry.get().hook(layout, object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.hasThrowable() || !clazz.isInstance(param.thisObject)) return
                     val original = param.result as? View ?: return
@@ -241,7 +248,7 @@ internal object ConversationTabsRuntime {
                     reload()
                 }
             })
-            hooks += HookRegistry.get().hook(resume, object : XC_MethodHook() {
+            hooks += HookRegistry.get().hook(resume, object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (param.hasThrowable() || !clazz.isInstance(param.thisObject)) return
                     clearChangedAccount()
@@ -251,7 +258,7 @@ internal object ConversationTabsRuntime {
                     reload()
                 }
             })
-            hooks += HookRegistry.get().hook(destroy, object : XC_MethodHook() {
+            hooks += HookRegistry.get().hook(destroy, object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     if (!clazz.isInstance(param.thisObject)) return
                     hosts.remove(param.thisObject)?.get()?.let { removeHost(it) }
@@ -582,7 +589,7 @@ internal object ConversationTabsRuntime {
         ).distinct()
         targets.forEach { method ->
             runCatching {
-                listGuardHooks += HookRegistry.get().hook(method, object : XC_MethodHook() {
+                listGuardHooks += HookRegistry.get().hook(method, object : MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         if (SystemClock.uptimeMillis() > globalTabSwitchGuardUntilMs) return
                         val targetList = param.thisObject as? View ?: return
@@ -609,7 +616,7 @@ internal object ConversationTabsRuntime {
                 ).distinct()
                 lmTargets.forEach { method ->
                     runCatching {
-                        listGuardHooks += HookRegistry.get().hook(method, object : XC_MethodHook() {
+                        listGuardHooks += HookRegistry.get().hook(method, object : MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam) {
                                 if (SystemClock.uptimeMillis() > globalTabSwitchGuardUntilMs) return
                                 val pos = param.args?.getOrNull(0) as? Int ?: return

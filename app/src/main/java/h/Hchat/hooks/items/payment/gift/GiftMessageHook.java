@@ -1,5 +1,7 @@
 package h.Hchat.hooks.items.payment.gift;
 
+import h.Hchat.hooks.core.MethodHook;
+import io.github.libxposed.api.XposedInterface.HookHandle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -10,9 +12,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
-import de.robv.android.xposed.XC_MethodHook;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.api.core.WeChatApis;
+import h.Hchat.hooks.api.message.WeChatMessageEventApi;
 import h.Hchat.hooks.core.HookRegistry;
 import h.Hchat.hooks.items.payment.detect.RedPacketParser;
 import h.Hchat.hooks.items.payment.detect.RedPacketReflector;
@@ -54,7 +57,7 @@ public class GiftMessageHook {
                 }
                 if (indexes.isEmpty()) continue;
 
-                XC_MethodHook.Unhook unhook = HookRegistry.get().hook(method, new XC_MethodHook() {
+                HookHandle unhook = HookRegistry.get().hook(method, new MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         Object[] args = param.args;
@@ -89,6 +92,8 @@ public class GiftMessageHook {
             xml = content.substring(split + 2);
         }
         if (xml.indexOf("<orderid>") < 0) return;
+        WeChatMessageEventApi events = WeChatApis.messageEvents();
+        if (events != null && events.isBlockedAddMsg(addMsg)) return;
 
         final String orderId = RedPacketParser.getXmlParamByTag(xml, "orderid");
         if (TextUtils.isEmpty(orderId)) return;

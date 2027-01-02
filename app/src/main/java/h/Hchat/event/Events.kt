@@ -50,6 +50,8 @@ object Events {
         @JvmField val nativeUrl: String?
     )
 
+    internal class BeforeSwipeQuote(val talker: String, val msgId: Long, val message: Any?)
+
     class MessageRecalled(
         @JvmField val talker: String,
         @JvmField val sourceMsgId: Long,

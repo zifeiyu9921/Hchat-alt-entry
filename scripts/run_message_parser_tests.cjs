@@ -34,6 +34,8 @@ const source = 'app/src/main/java/h/Hchat/';
 const tests = 'scripts/tests/message_parser/';
 run(java, ['-Xmx256m', '-cp', compiler.join(path.delimiter), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
     '-no-stdlib', '-no-reflect', '-classpath', stdlib, '-d', models,
+    source + 'utils/XmlValueReader.java',
+    source + 'hooks/items/payment/transfer/TransferMessageParser.kt',
     ...['WeChatMessage.kt', 'WeChatMessageTypes.kt', 'WeChatParsedMessage.kt']
         .map(file => source + 'hooks/api/model/' + file)]);
 const classpath = [output, models, stdlib].join(path.delimiter);

@@ -6,6 +6,7 @@ import h.Hchat.hooks.items.payment.core.PaymentTemplateTimeFormatter
 import h.Hchat.hooks.items.payment.core.RedPacketSettings
 import h.Hchat.hooks.items.payment.core.RedPacketState
 import h.Hchat.hooks.items.payment.detect.RedPacketParser
+import h.Hchat.utils.XmlValueReader
 
 /**
  * 红包通知/回复模板变量替换。
@@ -60,7 +61,7 @@ class RedPacketTemplateFormatter(
     private fun resolveSender(nativeUrl: String?, content: String?): String {
         var sender = if (!TextUtils.isEmpty(nativeUrl)) state.senderMap[nativeUrl] else ""
         if (TextUtils.isEmpty(sender) || isGroupId(sender)) {
-            val xmlSender = RedPacketParser.getXmlParamByTag(content, "fromusername")
+            val xmlSender = XmlValueReader.getAppMsgValue(content, "fromusername")
             if (!TextUtils.isEmpty(xmlSender) && !isGroupId(xmlSender)) sender = xmlSender
         }
         return RedPacketParser.normalizeUsername(sender)

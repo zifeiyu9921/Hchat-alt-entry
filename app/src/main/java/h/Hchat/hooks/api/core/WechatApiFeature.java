@@ -46,8 +46,9 @@ public class WechatApiFeature implements Feature {
 
     @Override
     public void install(FeatureContext context) throws Throwable {
-        WeChatNetworkDispatcher dispatcher = new WeChatNetworkDispatcher(this::log);
         WeChatConfigApi configApi = new WeChatConfigApi(context.hostContext(), this::log);
+        WeChatNetworkDispatcher dispatcher = new WeChatNetworkDispatcher(
+                message -> log(message + " 微信=" + configApi.wechatVersionName()));
         WeChatNetworkApi networkApi = new WeChatNetworkApi(dispatcher, this::log);
         WeChatDatabaseApi databaseApi = new WeChatDatabaseApi(context.dexFinder(), this::log);
         WeChatAccountApi accountApi = new WeChatAccountApi(
@@ -126,6 +127,7 @@ public class WechatApiFeature implements Feature {
                 conversationChangeApi, contactChangeApi, chatroomChangeApi,
                 lifecycleApi, diagnosticsApi, taskApi, messageObserveApi, chatPageApi, versionApi,
                 transferApi, verifyUserApi, snsApi);
+        messageApi.prepareSendXml();
         DexInstallScheduler.scheduleTask("wechat_api:warmup", "微信公共API预热",
                 DexInstallScheduler.Stage.BRIDGE, 1000, () -> {
             try {
@@ -181,6 +183,8 @@ public class WechatApiFeature implements Feature {
 
     @Override
     public void onDestroy(FeatureContext context) {
+        WeChatNetworkApi networkApi = WeChatApis.network();
+        if (networkApi != null) networkApi.releaseHooks();
         WeChatTaskApi taskApi = WeChatApis.tasks();
         if (taskApi != null) taskApi.shutdown();
         WeChatApis.clear();

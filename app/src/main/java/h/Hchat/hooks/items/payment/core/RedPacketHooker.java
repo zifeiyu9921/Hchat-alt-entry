@@ -13,13 +13,11 @@ import java.util.concurrent.ConcurrentHashMap;
 import h.Hchat.dexkit.DexFinder;
 import h.Hchat.hooks.api.core.WeChatApis;
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi;
-import h.Hchat.hooks.api.net.WeChatNetworkDispatcher;
 import h.Hchat.hooks.api.runtime.WeChatTaskApi;
 import h.Hchat.hooks.items.payment.detect.RedPacketDatabaseHook;
 import h.Hchat.hooks.items.payment.detect.RedPacketFilter;
 import h.Hchat.hooks.items.payment.detect.RedPacketMessageHook;
 import h.Hchat.hooks.items.payment.detect.RedPacketParser;
-import h.Hchat.hooks.items.payment.fake.RedPacketFakePacketHook;
 import h.Hchat.hooks.items.payment.grab.RedPacketSilentHandler;
 import h.Hchat.hooks.items.payment.grab.RedPacketUiAutomator;
 import h.Hchat.hooks.items.payment.notify.RedPacketAnnouncer;
@@ -27,8 +25,8 @@ import h.Hchat.hooks.items.payment.notify.RedPacketNotificationCenter;
 import h.Hchat.hooks.items.payment.notify.RedPacketNotifier;
 import h.Hchat.hooks.items.payment.notify.RedPacketTemplateFormatter;
 import h.Hchat.hooks.items.payment.reply.RedPacketAutoReply;
-import h.Hchat.hooks.items.payment.reply.RedPacketWishSender;
 import h.Hchat.utils.KavaReflector;
+import h.Hchat.utils.XmlValueReader;
 
 /**
  * RedPacketHooker - 红包抢包核心逻辑
@@ -46,14 +44,11 @@ public class RedPacketHooker {
     private final RedPacketStats stats;
     private final RedPacketNotificationCenter notificationCenter;
     private final RedPacketFilter filter;
-    private final WeChatNetworkDispatcher networkDispatcher;
     private final RedPacketMessageHook messageHook;
     private final RedPacketDatabaseHook databaseHook;
     private final RedPacketUiAutomator uiAutomator;
-    private final RedPacketFakePacketHook fakePacketHook;
     private final RedPacketSilentHandler silentHandler;
     private final RedPacketAutoReply autoReply;
-    private final RedPacketWishSender wishSender;
     private final RedPacketAnnouncer announcer;
     private final RedPacketNewGroupBlocker newGroupBlocker;
     private final Set<String> pendingTaskKeys = ConcurrentHashMap.newKeySet();
@@ -87,7 +82,6 @@ public class RedPacketHooker {
         this.announcer = new RedPacketAnnouncer(context, settings, formatter, this::logx);
         this.newGroupBlocker = new RedPacketNewGroupBlocker(settings, this::logx);
         this.filter = new RedPacketFilter(settings);
-        this.networkDispatcher = new WeChatNetworkDispatcher(this::logx);
         this.messageHook = new RedPacketMessageHook(
                 dexFinder,
                 settings,
@@ -111,29 +105,17 @@ public class RedPacketHooker {
                 this::handleUiFailed,
                 this::logx
         );
-        this.fakePacketHook = new RedPacketFakePacketHook(
-                classLoader,
-                dexFinder,
-                settings,
-                this::logx
-        );
         this.autoReply = new RedPacketAutoReply(
                 settings,
                 state,
                 this::getLoginWxid,
                 this::logx
         );
-        this.wishSender = new RedPacketWishSender(
-                dexFinder,
-                settings,
-                networkDispatcher,
-                this::logx
-        );
         this.silentHandler = new RedPacketSilentHandler(
                 dexFinder,
                 settings,
                 state,
-                networkDispatcher,
+                WeChatApis.network(),
                 stats::incrementSuccess,
                 this::handleSilentReceived,
                 this::handleSilentFailed,
@@ -163,10 +145,6 @@ public class RedPacketHooker {
             databaseHook.hook();
         }
         uiAutomator.hook();
-        fakePacketHook.hook();
-
-        // 网络队列 hook
-        findNetworkQueue();
 
         // Hook 收红包响应回调 (onGYNetEnd) - 收到响应后自动构造拆红包请求
         silentHandler.hookReceiveCallback();
@@ -261,25 +239,19 @@ public class RedPacketHooker {
     }
 
     private void handleObservedMessage(WeChatMessageObserveApi.ObservedMessage message) {
-        if (message == null || !message.isRedPacket()) return;
-        String nativeUrl = message.nativeUrl;
+        if (message == null || !message.isApp() || !message.isRedPacket() || !settings.isEnabled()) return;
+        String nativeUrl = message.nativeUrl.trim();
         String xml = !TextUtils.isEmpty(message.xml) ? message.xml : message.content;
         if (TextUtils.isEmpty(nativeUrl)) {
-            nativeUrl = RedPacketParser.getXmlParamByTag(xml, "nativeurl");
-        }
-        if (TextUtils.isEmpty(nativeUrl) && !TextUtils.isEmpty(message.content)) {
-            nativeUrl = RedPacketParser.getXmlParamByTag(message.content, "nativeurl");
-        }
-        if (TextUtils.isEmpty(nativeUrl)) {
-            logx("ERROR 识别到红包但链接为空，停止处理：来源=" + message.source
-                    + " XML长度=" + (xml == null ? 0 : xml.length())
-                    + " 内容长度=" + (message.content == null ? 0 : message.content.length()));
+            logx("ERROR 红包缺少领取链接：来源=" + message.source + " 消息类型=" + message.getType()
+                    + " 含支付信息=" + xml.contains("<wcpayinfo")
+                    + " 含链接标签=" + xml.contains("<nativeurl") + " XML长度=" + xml.length());
             return;
         }
 
-        String exclusiveRecvUser = RedPacketParser.getXmlParamByTag(xml, "exclusive_recv_username");
+        String exclusiveRecvUser = XmlValueReader.getAppMsgValue(xml, "exclusive_recv_username");
         if (TextUtils.isEmpty(exclusiveRecvUser) && !TextUtils.isEmpty(message.content)) {
-            exclusiveRecvUser = RedPacketParser.getXmlParamByTag(message.content, "exclusive_recv_username");
+            exclusiveRecvUser = XmlValueReader.getAppMsgValue(message.content, "exclusive_recv_username");
         }
         String sender = resolveRedPacketSender(message, xml, nativeUrl);
         processDetectedRedBag(
@@ -294,9 +266,9 @@ public class RedPacketHooker {
     private String resolveRedPacketSender(WeChatMessageObserveApi.ObservedMessage message,
                                           String xml,
                                           String nativeUrl) {
-        String sender = RedPacketParser.getXmlParamByTag(xml, "fromusername");
+        String sender = XmlValueReader.getAppMsgValue(xml, "fromusername");
         if (TextUtils.isEmpty(sender) && !TextUtils.isEmpty(message.content)) {
-            sender = RedPacketParser.getXmlParamByTag(message.content, "fromusername");
+            sender = XmlValueReader.getAppMsgValue(message.content, "fromusername");
         }
         if (TextUtils.isEmpty(sender)) {
             sender = RedPacketParser.getNativeUrlParam(nativeUrl, "sendusername");
@@ -341,7 +313,7 @@ public class RedPacketHooker {
             String content = state.contentMap.get(nativeUrl);
             String talker = state.talkerMap.get(nativeUrl);
             String exclusiveRecvUser = !TextUtils.isEmpty(content)
-                    ? RedPacketParser.getXmlParamByTag(content, "exclusive_recv_username")
+                    ? XmlValueReader.getAppMsgValue(content, "exclusive_recv_username")
                     : null;
             String rejectReason = getRedBagRejectReason(sender, talker, content, exclusiveRecvUser, nativeUrl);
             if (rejectReason != null) {
@@ -387,16 +359,12 @@ public class RedPacketHooker {
         }
     }
 
-    // ==================== 自动祝福语 ====================
-
-    private void handleSilentReceived(String amount, String talker,
-                                      String nativeUrl, String sendId, Object jsonObj) {
+    private void handleSilentReceived(String amount, String talker, String nativeUrl) {
         try {
             RedPacketEffectiveRule rule = resolveReceivedRule(nativeUrl);
             notificationCenter.notifyReceived(amount, talker, nativeUrl, rule);
             announcer.announceReceived(amount, talker, nativeUrl, rule);
             autoReply.replyAfterGrabbed(nativeUrl, talker, amount, false);
-            wishSender.sendFromOpenResult(sendId, jsonObj);
         } finally {
             state.finishDetectedPacket(nativeUrl);
         }
@@ -553,12 +521,6 @@ public class RedPacketHooker {
             } catch (Throwable ignored) {}
         }
         return false;
-    }
-
-    // ==================== 静默模式 ====================
-
-    private void findNetworkQueue() {
-        networkDispatcher.hookNetworkQueue(dexFinder.netQueueClass, dexFinder.netQueueCandidateClasses);
     }
 
     // ==================== AddMsg 预监听 ====================

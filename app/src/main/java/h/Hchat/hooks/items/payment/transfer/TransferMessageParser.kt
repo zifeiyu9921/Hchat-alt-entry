@@ -1,7 +1,6 @@
 package h.Hchat.hooks.items.payment.transfer
 
-import java.util.Locale
-import java.util.regex.Pattern
+import h.Hchat.utils.XmlValueReader
 
 data class TransferMessageInfo(
     val transactionId: String,
@@ -22,10 +21,7 @@ data class TransferMessageInfo(
 private val PENDING_PAY_SUBTYPES = setOf("1", "7", "21", "27")
 
 object TransferMessageParser {
-    fun isLikelyTransferText(content: String?): Boolean {
-        val xml = extractXml(content)
-        return xml.isNotBlank() && looksLikeTransfer(xml)
-    }
+    fun isLikelyTransferText(content: String?): Boolean = parse(content, null) != null
 
     fun parse(content: String?, fallbackPayer: String?): TransferMessageInfo? {
         val xml = extractXml(content)
@@ -37,6 +33,7 @@ object TransferMessageParser {
         val transId = tag(xml, "transferid")
             .ifBlank { tag(xml, "transfer_id") }
             .ifBlank { tag(xml, "trans_id") }
+        if (transactionId.isBlank() || transId.isBlank()) return null
         val payer = tag(xml, "payer_username")
             .ifBlank { tag(xml, "payerusername") }
             .ifBlank { tag(xml, "fromusername") }
@@ -45,9 +42,8 @@ object TransferMessageParser {
             .ifBlank { tag(xml, "receiverusername") }
             .ifBlank { tag(xml, "tousername") }
         val invalidTime = tag(xml, "invalidtime").toIntOrNull() ?: 0
-        val totalFee = tag(xml, "total_fee").toIntOrNull()
-            ?: tag(xml, "feederval").toIntOrNull()
-            ?: amountToFen(parseAmount(xml))
+        val fen = tag(xml, "total_fee").toIntOrNull() ?: tag(xml, "feederval").toIntOrNull()
+            ?: parseAmountInFen(tag(xml, "feedesc"))
         val paySubtype = tag(xml, "paysubtype")
         return TransferMessageInfo(
             transactionId = transactionId,
@@ -55,8 +51,8 @@ object TransferMessageParser {
             payerUsername = payer,
             receiverUsername = receiver,
             invalidTime = invalidTime,
-            totalFee = totalFee,
-            amount = parseAmount(xml),
+            totalFee = fen,
+            amount = fen / 100.0,
             paySubtype = paySubtype,
             transferAttach = tag(xml, "transfer_attach").ifBlank { tag(xml, "transferattach") },
             rawXml = xml
@@ -73,7 +69,7 @@ object TransferMessageParser {
     private fun extractXml(content: String?): String {
         if (content.isNullOrBlank()) return ""
         val index = content.indexOf(":\n")
-        return if (index > 0 && content.indexOf("<", index) > index) {
+        return if (index > 0 && content.indexOf('<') > index) {
             content.substring(index + 2)
         } else {
             content
@@ -81,35 +77,15 @@ object TransferMessageParser {
     }
 
     private fun looksLikeTransfer(xml: String): Boolean {
-        val lower = xml.lowercase(Locale.US)
-        return lower.contains("<wcpayinfo")
-            && (lower.contains("<transferid") || lower.contains("<transfer_id")
-                || lower.contains("<trans_id") || lower.contains("<transcationid")
-                || lower.contains("<transactionid") || lower.contains("<transaction_id"))
+        if (!xml.contains("<wcpayinfo")) return false
+        val type = tag(xml, "type")
+        return type.isEmpty() || type == "2000" || type == "2011"
     }
 
-    private fun tag(xml: String, tag: String): String {
-        if (xml.isBlank() || tag.isBlank()) return ""
-        return try {
-            val pattern = Pattern.compile(
-                "<$tag\\b[^>]*>\\s*(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?\\s*</$tag>",
-                Pattern.CASE_INSENSITIVE or Pattern.DOTALL
-            )
-            pattern.matcher(xml).let { matcher ->
-                if (matcher.find()) matcher.group(1)?.trim().orEmpty() else ""
-            }
-        } catch (_: Throwable) {
-            ""
-        }
-    }
+    private fun tag(xml: String, tag: String): String = XmlValueReader.getAppMsgValue(xml, tag)
 
-    private fun parseAmount(xml: String): Double {
-        val fen = tag(xml, "total_fee").toIntOrNull() ?: tag(xml, "feederval").toIntOrNull()
-        if (fen != null) return fen / 100.0
-        val desc = tag(xml, "feedesc")
-        val numeric = desc.replace(Regex("[^0-9.]"), "")
-        return numeric.toDoubleOrNull() ?: 0.0
+    private fun parseAmountInFen(description: String): Int {
+        val amount = description.replace(Regex("[^0-9.]"), "").toBigDecimalOrNull() ?: return 0
+        return runCatching { amount.movePointRight(2).intValueExact() }.getOrDefault(0)
     }
-
-    private fun amountToFen(amount: Double): Int = (amount * 100.0).toInt()
 }

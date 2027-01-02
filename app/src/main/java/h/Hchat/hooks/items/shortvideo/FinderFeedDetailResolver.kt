@@ -1,9 +1,10 @@
 package h.Hchat.hooks.items.shortvideo
 
+import h.Hchat.hooks.core.MethodHook
 import android.os.Looper
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.hooks.api.core.WeChatApis
+import h.Hchat.hooks.api.media.WeChatInternalServices
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.utils.HLog
@@ -20,7 +21,7 @@ import java.util.concurrent.TimeUnit
 
 internal class FinderFeedDetailResolver private constructor(
     val runtimeKey: String,
-    private val requestConstructor: Constructor<*>
+    private val requestDetail: (Long, String, Int) -> Any?
 ) {
     private val cache = ConcurrentHashMap<String, CachedFeed>()
 
@@ -40,43 +41,14 @@ internal class FinderFeedDetailResolver private constructor(
             HLog.e("$TAG 视频号 objectId 无效: $objectId")
             return null
         }
-        val scene = KavaReflector.newInstance(
-            requestConstructor,
-            feedId,
-            objectNonceId,
-            commentScene.takeIf { it > 0 } ?: DEFAULT_COMMENT_SCENE,
-            System.identityHashCode(this)
-        ) ?: run {
-            HLog.e("$TAG 创建视频号详情请求失败: objectId=$objectId")
-            return null
-        }
-        val request = PendingRequest(feedId)
-        pending[scene] = request
-        val sent = runCatching { WeChatApis.network()?.sendRequest(scene) == true }
-            .onFailure { request.failure = it }
-            .getOrDefault(false)
-        if (!sent) {
-            pending.remove(scene)
-            HLog.e("$TAG 发送视频号详情请求失败: objectId=$objectId")
-            return null
-        }
-        val finished = runCatching {
-            request.completed.await(DETAIL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        }.getOrElse {
-            Thread.currentThread().interrupt()
-            false
-        }
-        if (!finished) {
-            pending.remove(scene)
-            HLog.e("$TAG 等待视频号详情超时: objectId=$objectId")
-            return null
-        }
-        request.failure?.let {
-            HLog.e("$TAG 获取视频号详情失败: objectId=$objectId ${it.message}", it)
-            return null
-        }
-        return request.finderObject?.also {
-            cache[cacheKey] = CachedFeed(it, System.currentTimeMillis())
+        val scene = commentScene.takeIf { it > 0 } ?: DEFAULT_COMMENT_SCENE
+        return requestDetail(feedId, objectNonceId, scene)?.also {
+            val now = System.currentTimeMillis()
+            if (cache.size >= 64) {
+                cache.entries.removeIf { entry -> now - entry.value.savedAt >= CACHE_TTL_MS }
+                if (cache.size >= 64) cache.clear()
+            }
+            cache[cacheKey] = CachedFeed(it, now)
         }
     }
 
@@ -91,6 +63,7 @@ internal class FinderFeedDetailResolver private constructor(
     companion object {
         private const val TAG = "[Hchat:FinderDetail]"
         private const val PREFS_NAME = "Hchat_finder_feed_detail_cache"
+        private const val CACHE_SERVICE = "request_finder_object_v1"
         private const val CACHE_CONSTRUCTOR = "request_constructor_v2"
         private const val CACHE_CALLBACK = "request_callback_v2"
         private const val CGI_URI = "/cgi-bin/micromsg-bin/findergetcommentdetail"
@@ -108,6 +81,9 @@ internal class FinderFeedDetailResolver private constructor(
             val classLoader = context.hostClassLoader()
             val runtimeKey = DexMethodCache.runtimeKey(hostContext, classLoader)
             val prefs = DexMethodCache.prefs(hostContext, PREFS_NAME)
+            DexMethodCache.load(prefs, runtimeKey, classLoader, CACHE_SERVICE)
+                ?.takeIf(::isDetailMethod)
+                ?.let { return serviceResolver(context, runtimeKey, it) }
             var constructor = DexMethodCache.loadConstructor(
                 prefs,
                 runtimeKey,
@@ -122,15 +98,121 @@ internal class FinderFeedDetailResolver private constructor(
             if (constructor == null || callback == null) {
                 DexMethodCache.clear(prefs, runtimeKey, CACHE_CONSTRUCTOR)
                 DexMethodCache.clear(prefs, runtimeKey, CACHE_CALLBACK)
-                constructor = locateRequestConstructor(context) ?: return null
+                constructor = locateRequestConstructor(context) ?: run {
+                    // 8.0.80 起旧网络场景已移除，交给微信的视频号服务构造和调度详情请求。
+                    val method = locateDetailMethod(context) ?: return null
+                    DexMethodCache.save(prefs, runtimeKey, CACHE_SERVICE, method)
+                    return serviceResolver(context, runtimeKey, method)
+                }
                 callback = locateCallbackMethod(constructor.declaringClass) ?: return null
             }
-            val resolvedConstructor = constructor ?: return null
+            val resolvedConstructor = constructor
             val resolvedCallback = callback ?: return null
             if (!installCallbackHook(resolvedCallback)) return null
             DexMethodCache.saveConstructor(prefs, runtimeKey, CACHE_CONSTRUCTOR, resolvedConstructor)
             DexMethodCache.save(prefs, runtimeKey, CACHE_CALLBACK, resolvedCallback)
-            return FinderFeedDetailResolver(runtimeKey, resolvedConstructor)
+            return FinderFeedDetailResolver(runtimeKey) { feedId, nonce, scene ->
+                requestLegacy(resolvedConstructor, feedId, nonce, scene)
+            }
+        }
+
+        private fun serviceResolver(
+            context: FeatureContext,
+            runtimeKey: String,
+            method: Method
+        ): FinderFeedDetailResolver? {
+            val finder = context.dexFinder()
+            if (finder.serviceGetterMethod == null) finder.resolveServiceManagerApi()
+            if (finder.serviceGetterMethod == null) return null
+            return FinderFeedDetailResolver(runtimeKey) { feedId, nonce, scene ->
+                runCatching {
+                    val service = WeChatInternalServices.getService(finder, method.declaringClass)
+                        ?: error("视频号服务未就绪")
+                    // 已有数值 objectId 时，微信将第 4 个参数 encryptedObjectId 留空。
+                    val result = KavaReflector.invokeOrThrow(method, service, feedId, nonce, scene, "")
+                    result?.takeIf { isTargetFinderObject(it, feedId, allowUnknownId = false) }
+                }.getOrElse {
+                    if (it is InterruptedException || it.cause is InterruptedException) Thread.currentThread().interrupt()
+                    HLog.e("$TAG 微信 ${WeChatApis.version()?.versionName()} 获取详情失败: $method", it)
+                    null
+                }
+            }
+        }
+
+        private fun locateDetailMethod(context: FeatureContext): Method? {
+            val candidates = runCatching {
+                context.dexKitBridge().findMethod(FindMethod().apply {
+                    matcher(MethodMatcher().apply {
+                        usingEqStrings(
+                            "Finder.FinderCommonFeatureService",
+                            "requestFinderObject wait ",
+                            "requestFinderObject notify "
+                        )
+                        returnType(FINDER_OBJECT_CLASS)
+                    })
+                }).mapNotNull { data ->
+                    data.getMethodInstance(context.hostClassLoader()).takeIf(::isDetailMethod)
+                }.distinct()
+            }.getOrElse {
+                HLog.e("$TAG 微信 ${WeChatApis.version()?.versionName()} 定位 requestFinderObject 失败", it)
+                return null
+            }
+            if (candidates.size != 1) {
+                HLog.e("$TAG 微信 ${WeChatApis.version()?.versionName()} 定位 requestFinderObject 失败: count=${candidates.size}")
+            }
+            return candidates.singleOrNull()
+        }
+
+        private fun isDetailMethod(method: Method): Boolean {
+            return !KavaReflector.isStatic(method) && !KavaReflector.isAbstract(method) &&
+                method.returnType.name == FINDER_OBJECT_CLASS &&
+                method.parameterTypes.contentEquals(
+                    arrayOf(java.lang.Long.TYPE, String::class.java, Integer.TYPE, String::class.java)
+                )
+        }
+
+        private fun requestLegacy(
+            requestConstructor: Constructor<*>,
+            feedId: Long,
+            objectNonceId: String,
+            commentScene: Int
+        ): Any? {
+            val request = PendingRequest(feedId)
+            val scene = KavaReflector.newInstance(
+                requestConstructor,
+                feedId,
+                objectNonceId,
+                commentScene,
+                System.identityHashCode(request)
+            ) ?: run {
+                HLog.e("$TAG 创建视频号详情请求失败: objectId=$feedId")
+                return null
+            }
+            pending[scene] = request
+            val sent = runCatching { WeChatApis.network()?.sendRequest(scene) == true }
+                .onFailure { request.failure = it }
+                .getOrDefault(false)
+            if (!sent) {
+                pending.remove(scene)
+                HLog.e("$TAG 发送视频号详情请求失败: objectId=$feedId")
+                return null
+            }
+            val finished = runCatching {
+                request.completed.await(DETAIL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            }.getOrElse {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (!finished) {
+                pending.remove(scene)
+                HLog.e("$TAG 等待视频号详情超时: objectId=$feedId")
+                return null
+            }
+            request.failure?.let {
+                HLog.e("$TAG 获取视频号详情失败: objectId=$feedId ${it.message}", it)
+                return null
+            }
+            return request.finderObject
         }
 
         private fun locateCallbackMethod(owner: Class<*>): Method? {
@@ -152,7 +234,7 @@ internal class FinderFeedDetailResolver private constructor(
             }.onFailure {
                 HLog.e("$TAG DexKit定位视频号详情请求失败: ${it.message}", it)
             }.getOrDefault(emptyList())
-            if (candidates.size != 1) {
+            if (candidates.size > 1) {
                 HLog.e("$TAG 视频号详情请求候选数量异常: count=${candidates.size}")
             }
             return candidates.singleOrNull()
@@ -185,7 +267,7 @@ internal class FinderFeedDetailResolver private constructor(
         private fun installCallbackHook(method: Method): Boolean {
             if (!hookedCallbacks.add(method)) return true
             return runCatching {
-                HookRegistry.get().hook(method, object : XC_MethodHook() {
+                HookRegistry.get().hook(method, object : MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val scene = param.thisObject ?: return
                         val request = pending.remove(scene) ?: return

@@ -1,16 +1,18 @@
 package h.Hchat.hooks.items.chattime
 
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.view.View
-import android.widget.AbsListView
 import android.widget.TextView
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
+import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.items.editmsg.MessageTimeEditor
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
@@ -20,7 +22,6 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
-import java.util.ArrayDeque
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
@@ -40,6 +41,9 @@ class ChatTimeStyleFeature : BaseFeature() {
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = ChatTimeStyleRuntime(context)
+        trackSubscription(WeChatApis.lifecycle()?.subscribe { event ->
+            if (event.isDestroy) runtime?.editor?.closeDialogFor(event.activity)
+        })
         scheduleInstall()
         subscribe(Events.DexReady::class.java) { scheduleInstall() }
     }
@@ -63,8 +67,6 @@ class ChatTimeStyleFeature : BaseFeature() {
 private class ChatTimeStyleRuntime(
     private val context: FeatureContext
 ) {
-    private data class BindState(val timeHolder: Any?)
-
     private data class BoundTime(
         val msgId: Long,
         val msgSvrId: Long,
@@ -73,7 +75,9 @@ private class ChatTimeStyleRuntime(
         val nativeText: CharSequence,
         val nativeVisibility: Int,
         val holder: WeakReference<Any>,
-        val root: WeakReference<View>
+        val root: WeakReference<View>,
+        val talker: String,
+        var edit: MessageTimeEditor.Binding? = null
     )
 
     private val prefs = HchatStorage.preferences(context.hostContext(), ChatTimeStyleSettings.PREFS_NAME)
@@ -82,17 +86,15 @@ private class ChatTimeStyleRuntime(
     private val timeFieldCache = ConcurrentHashMap<Class<*>, Field>()
     private val unsupportedTimeHolders = ConcurrentHashMap.newKeySet<Class<*>>()
     private val bindings = Collections.synchronizedMap(WeakHashMap<TextView, BoundTime>())
-    private val bindStates = ThreadLocal<ArrayDeque<BindState>>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    val editor = MessageTimeEditor(context, ::refreshAttachedTimes)
+    @Volatile private var destroyed = false
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == ChatTimeStyleSettings.KEY_ENABLE ||
             key == ChatTimeStyleSettings.KEY_MODE ||
             key == ChatTimeStyleSettings.KEY_TIME_FORMAT
         ) {
-            if (!isEnabled() || currentMode() == ChatTimeStyleSettings.MODE_ORIGINAL) {
-                restoreAndClearAttachedTimes()
-            } else {
-                refreshAttachedTimes()
-            }
+            refreshAttachedTimes()
         }
     }
 
@@ -100,11 +102,14 @@ private class ChatTimeStyleRuntime(
 
     init {
         prefs.registerOnSharedPreferenceChangeListener(preferenceListener)
+        editor.start()
     }
 
     fun destroy() {
+        destroyed = true
         prefs.unregisterOnSharedPreferenceChangeListener(preferenceListener)
-        restoreAndClearAttachedTimes()
+        editor.destroy()
+        refreshAttachedTimes()
     }
 
     @Synchronized
@@ -115,26 +120,18 @@ private class ChatTimeStyleRuntime(
             return false
         }
         return runCatching {
-            HookRegistry.get().hook(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val active = isEnabled() && currentMode() != ChatTimeStyleSettings.MODE_ORIGINAL
-                    if (!active && bindings.isEmpty()) return
-                    val state = BindState(captureTimeHolder(param.args))
-                    restoreBoundTime(param.args, state.timeHolder)
-                    if (active) {
-                        val stack = bindStates.get() ?: ArrayDeque<BindState>().also(bindStates::set)
-                        stack.addLast(state)
-                    }
+            HookRegistry.get().intercept(method, "${ChatTimeStyleFeature.ID}.bind_time") { chain ->
+                val active = needsBinding()
+                val args = if (active || bindings.isNotEmpty()) chain.args.toTypedArray() else null
+                val timeHolder = if (args != null) {
+                    captureTimeHolder(args).also { restoreBoundTime(args, it) }
+                } else null
+                val result = chain.proceed()
+                if (active && args != null && needsBinding()) {
+                    bindTime(chain.thisObject, args, timeHolder)
                 }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val stack = bindStates.get()
-                    val state = stack?.pollLast() ?: return
-                    if (stack.isEmpty()) bindStates.remove()
-                    if (!isEnabled() || currentMode() == ChatTimeStyleSettings.MODE_ORIGINAL) return
-                    bindTime(param.thisObject, param.args, state.timeHolder)
-                }
-            })
+                result
+            }
             installed = true
             true
         }.getOrElse {
@@ -144,9 +141,7 @@ private class ChatTimeStyleRuntime(
     }
 
     private fun bindTime(owner: Any?, args: Array<Any?>?, capturedTimeHolder: Any?) {
-        if (!isEnabled()) return
         val mode = currentMode()
-        if (mode == ChatTimeStyleSettings.MODE_ORIGINAL) return
         val holder = messageHolder(args) ?: return
         val root = findRootView(holder) ?: return
         val timeView = findBoundTimeView(holder, root, capturedTimeHolder) ?: return
@@ -164,7 +159,8 @@ private class ChatTimeStyleRuntime(
             nativeText = timeView.text ?: "",
             nativeVisibility = timeView.visibility,
             holder = WeakReference(holder),
-            root = WeakReference(root)
+            root = WeakReference(root),
+            talker = KavaReflector.readField(message, "field_talker") as? String ?: ""
         )
         bindings[timeView] = bound
         applyStyle(timeView, bound, mode)
@@ -175,8 +171,7 @@ private class ChatTimeStyleRuntime(
         val root = findRootView(holder) ?: return
         val timeView = findBoundTimeView(holder, root, capturedTimeHolder) ?: return
         val bound = synchronized(bindings) { bindings.remove(timeView) } ?: return
-        timeView.text = bound.nativeText
-        timeView.visibility = bound.nativeVisibility
+        restore(timeView, bound)
     }
 
     private fun captureTimeHolder(args: Array<Any?>?): Any? {
@@ -219,58 +214,56 @@ private class ChatTimeStyleRuntime(
         return false
     }
 
+    private fun needsBinding(): Boolean = !destroyed &&
+        (editor.enabled || currentMode() != ChatTimeStyleSettings.MODE_ORIGINAL)
+
+    private fun restore(view: TextView, bound: BoundTime) {
+        bound.edit?.detach(view)
+        bound.edit = null
+        view.text = bound.nativeText
+        view.visibility = bound.nativeVisibility
+    }
+
     private fun applyStyle(view: TextView, bound: BoundTime, mode: String) {
-        when (mode) {
-            ChatTimeStyleSettings.MODE_HIDDEN -> view.visibility = View.GONE
-            ChatTimeStyleSettings.MODE_EVERY -> {
-                // 微信原生会隐藏大多数消息的时间行；该模式必须主动打开每一行。
-                view.visibility = View.VISIBLE
-                view.text = if (bound.createTime > 0L) {
-                    formatTime(bound.createTime)
-                } else {
-                    bound.nativeText
-                }
-            }
-            ChatTimeStyleSettings.MODE_CUSTOM -> {
-                view.visibility = bound.nativeVisibility
-                view.text = if (bound.nativeVisibility == View.VISIBLE && bound.createTime > 0L) {
-                    formatTime(bound.createTime)
-                } else {
-                    bound.nativeText
-                }
-            }
-            else -> {
-                view.text = bound.nativeText
-                view.visibility = bound.nativeVisibility
-            }
+        val visibility = when (mode) {
+            ChatTimeStyleSettings.MODE_HIDDEN -> View.GONE
+            ChatTimeStyleSettings.MODE_EVERY -> View.VISIBLE
+            else -> bound.nativeVisibility
         }
+        if (visibility == View.VISIBLE && editor.enabled) {
+            if (bound.edit == null) bound.edit = editor.bind(bound.talker, bound.msgId, bound.createTime)
+            bound.edit?.attach(view)
+        } else {
+            bound.edit?.detach(view)
+            bound.edit = null
+        }
+        val edited = bound.edit?.editedTime()
+        val text = when {
+            visibility != View.VISIBLE -> bound.nativeText
+            mode == ChatTimeStyleSettings.MODE_CUSTOM || mode == ChatTimeStyleSettings.MODE_EVERY ->
+                formatTime(edited ?: bound.createTime)
+            edited != null -> editor.nativeText(view.context, edited)
+            else -> bound.nativeText
+        }
+        if (view.text != text) view.text = text
+        if (view.visibility != visibility) view.visibility = visibility
     }
 
     private fun refreshAttachedTimes() {
-        val mode = currentMode()
-        if (!isEnabled() || mode == ChatTimeStyleSettings.MODE_ORIGINAL) {
-            restoreAndClearAttachedTimes()
-            return
-        }
+        // 编辑保存、样式变化和卸载共用同一次绑定校验，刷新前重新读取最新开关。
         val attached = synchronized(bindings) { bindings.entries.map { it.key to it.value } }
-        attached.forEach { (view, bound) ->
-            view.post {
-                if (view.parent != null && isCurrentBinding(view, bound)) {
+        if (attached.isEmpty()) return
+        mainHandler.post {
+            val active = needsBinding()
+            val mode = currentMode()
+            for ((view, bound) in attached) {
+                if (!isCurrentBinding(view, bound)) continue
+                val root = bound.root.get()
+                if (active && root != null && isViewWithinRoot(view, root)) {
                     applyStyle(view, bound, mode)
-                }
-            }
-        }
-    }
-
-    private fun restoreAndClearAttachedTimes() {
-        val attached = synchronized(bindings) { bindings.entries.map { it.key to it.value } }
-        attached.forEach { (view, bound) ->
-            view.post {
-                if (!isCurrentBinding(view, bound)) return@post
-                view.text = bound.nativeText
-                view.visibility = bound.nativeVisibility
-                synchronized(bindings) {
-                    if (bindings[view] === bound) bindings.remove(view)
+                } else {
+                    bindings.remove(view)
+                    restore(view, bound)
                 }
             }
         }
@@ -284,9 +277,12 @@ private class ChatTimeStyleRuntime(
         ChatTimeStyleSettings.DEFAULT_ENABLE
     )
 
-    private fun currentMode(): String = ChatTimeStyleSettings.normalizeMode(
-        prefs.getString(ChatTimeStyleSettings.KEY_MODE, ChatTimeStyleSettings.DEFAULT_MODE)
-    )
+    private fun currentMode(): String {
+        if (!isEnabled()) return ChatTimeStyleSettings.MODE_ORIGINAL
+        return ChatTimeStyleSettings.normalizeMode(
+            prefs.getString(ChatTimeStyleSettings.KEY_MODE, ChatTimeStyleSettings.DEFAULT_MODE)
+        )
+    }
 
     private fun formatTime(timestamp: Long): String {
         val pattern = prefs.getString(

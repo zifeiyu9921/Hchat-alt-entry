@@ -214,9 +214,10 @@ public final class Reflect {
         NameSpace ns = getThisNS(clas);
         if (null != ns)
             ns.setNode(callerInfo);
+        Object receiver = bcm == null ? null : bcm.staticReceiver(clas);
         Invocable method = resolveExpectedJavaMethod(
-            bcm, clas, null, methodName, args, true );
-        return method.invoke(null, args);
+            bcm, clas, receiver, methodName, args, receiver == null );
+        return method.invoke(receiver, args);
     }
 
     public static Object getStaticFieldValue(Class<?> clas, String fieldName)

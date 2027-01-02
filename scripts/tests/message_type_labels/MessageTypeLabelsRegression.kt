@@ -65,13 +65,27 @@ fun main() {
     same("记录消息（类型 115）", MessageTypeLabels.recordLabel(115))
     same("记录消息（类型 -1）", MessageTypeLabels.recordLabel(-1))
     same("记录消息（类型 9999）", MessageTypeLabels.recordLabel(9999))
-    // System/pat/revoke/invite and call rows must not receive an Hchat timestamp.
+    // Native system rows and both standalone date separators already own their labels.
     for (type in listOf(10000, 10002, 570425393, 64, 603979825, 889192497, 922746929,
-        268445456, 268445458, 285222674, -1879048191, 1077936177, 50, 52, 53, 1000052, 1000053)) {
+        268445456, 268445458, 285222674, 1077936177, 52, -1879048188)) {
         same(false, MessageDetailsVisibility.shouldShow(type))
     }
+    for (type in listOf(50, 53, 1000052, 1000053)) {
+        same(true, MessageDetailsVisibility.shouldShow(type))
+    }
+    same("通话消息", MessageTypeLabels.label(50, ""))
+    same("通话消息", MessageTypeLabels.label(53, ""))
+    same("语音通话", MessageTypeLabels.label(1000052, ""))
+    same("视频通话", MessageTypeLabels.label(1000053, ""))
+    for (type in listOf(-1879048191, -1879048190)) {
+        same(true, MessageDetailsVisibility.shouldShow(type))
+        same("语音提醒", MessageTypeLabels.label(type, ""))
+    }
+    same(true, MessageDetailsVisibility.shouldShow(-1879048189))
+    same("语音提醒确认", MessageTypeLabels.label(-1879048189, ""))
     // Retain ordinary messages, high-bit cards, signed gift cards and unknown types.
-    for (type in listOf(1, 3, 34, 42, 43, 47, 48, 49, 62, 66, 503316529, 419430449,
+    for (type in listOf(1, 3, 13, 23, 33, 39, 34, 37, 40, 42, 43, 47, 48, 49, 62, 66, 67,
+        436207665, 469762097, 503316529, 419430449, 553648177, 822083633, 974127153,
         754974769, 1090519089, -2130706383, -2113929167, 51, 9001, -77)) {
         same(true, MessageDetailsVisibility.shouldShow(type))
     }

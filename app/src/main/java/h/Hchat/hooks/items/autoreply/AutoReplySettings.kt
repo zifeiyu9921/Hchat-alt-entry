@@ -5,11 +5,91 @@ import h.Hchat.preferences.HchatStorage
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+
+internal enum class FriendActionMode { OFF, MANUAL, AUTO }
+
+// 设置页和运行时共用各自场景的历史配置前缀。
+internal enum class FriendFlow(prefix: String) {
+    INCOMING("auto_accept"),
+    OUTGOING("greet_accepted");
+
+    val welcomeModeKey = "${prefix}_welcome_mode"
+    val labelModeKey = "${prefix}_label_mode"
+    val delayMs = "${prefix}_delay_ms"
+    val tagEnable = "${prefix}_tag_enable"
+    val tagName = "${prefix}_tag_name"
+    val labelNewFriendEnable = "${prefix}_label_new_friend_enable"
+    val labelDateEnable = "${prefix}_label_date_enable"
+    val labelDateFormat = "${prefix}_label_date_format"
+    val labelExistingEnable = "${prefix}_label_existing_enable"
+    val labelSelectedNames = "${prefix}_label_selected_names"
+    val remarkNewFriendEnable = "${prefix}_remark_new_friend_enable"
+    val remarkNicknameSuffixEnable = "${prefix}_remark_nickname_suffix_enable"
+    val remarkDateEnable = "${prefix}_remark_date_enable"
+    val remarkDateFormat = "${prefix}_remark_date_format"
+    val remarkCustomEnable = "${prefix}_remark_custom_enable"
+    val remarkCustomText = "${prefix}_remark_custom_text"
+
+    // 模式在两次定时检查之间关闭后又开启，仍应取消原来排队的操作。
+    val generation = AtomicLong()
+    val welcomeGeneration = AtomicLong()
+    val labelGeneration = AtomicLong()
+}
 
 class AutoReplySettings(context: Context?) {
     private val prefs = context?.let { HchatStorage.preferences(it, PREFS_NAME) }
 
-    fun shouldHandleMessages(): Boolean = isEnabled() || getBoolean(KEY_GREET_ACCEPTED_ENABLE, false)
+    fun shouldHandleMessages(): Boolean = isEnabled() || isFriendFlowEnabled(FriendFlow.OUTGOING)
+
+    internal fun friendRequestMode(): FriendActionMode = readFriendMode(KEY_FRIEND_REQUEST_MODE)
+        ?: if (getBoolean(KEY_AUTO_ACCEPT_ENABLE, false)) FriendActionMode.AUTO else FriendActionMode.OFF
+
+    internal fun setFriendRequestMode(mode: FriendActionMode) {
+        if (mode == friendRequestMode()) return
+        prefs?.edit()?.putString(KEY_FRIEND_REQUEST_MODE, mode.name)
+            ?.putBoolean(KEY_AUTO_ACCEPT_ENABLE, mode == FriendActionMode.AUTO)?.apply()
+        FriendFlow.INCOMING.generation.incrementAndGet()
+    }
+
+    internal fun isFriendFlowEnabled(flow: FriendFlow): Boolean = when (flow) {
+        FriendFlow.INCOMING -> friendRequestMode() != FriendActionMode.OFF
+        FriendFlow.OUTGOING -> getBoolean(KEY_GREET_ACCEPTED_ENABLE, false)
+    }
+
+    internal fun setGreetAcceptedEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_GREET_ACCEPTED_ENABLE, enabled)?.apply()
+        FriendFlow.OUTGOING.generation.incrementAndGet()
+    }
+
+    internal fun friendWelcomeMode(flow: FriendFlow): FriendActionMode =
+        readFriendMode(flow.welcomeModeKey) ?: defaultFriendMode(flow)
+
+    internal fun setFriendWelcomeMode(flow: FriendFlow, mode: FriendActionMode) {
+        putString(flow.welcomeModeKey, mode.name)
+        flow.welcomeGeneration.incrementAndGet()
+    }
+
+    internal fun friendLabelMode(flow: FriendFlow): FriendActionMode =
+        readFriendMode(flow.labelModeKey) ?: defaultFriendMode(flow)
+
+    internal fun setFriendLabelMode(flow: FriendFlow, mode: FriendActionMode) {
+        putString(flow.labelModeKey, mode.name)
+        flow.labelGeneration.incrementAndGet()
+    }
+
+    private fun defaultFriendMode(flow: FriendFlow): FriendActionMode =
+        if (flow == FriendFlow.INCOMING && friendRequestMode() == FriendActionMode.MANUAL) {
+            FriendActionMode.MANUAL
+        } else {
+            FriendActionMode.AUTO
+        }
+
+    private fun readFriendMode(key: String): FriendActionMode? {
+        val value = getString(key, "")
+        if (value.isEmpty()) return null
+        return FriendActionMode.entries.firstOrNull { it.name == value } ?: FriendActionMode.OFF
+    }
 
     fun isEnabled(): Boolean = getBoolean(KEY_ENABLE, DEFAULT_ENABLE)
 
@@ -259,37 +339,10 @@ class AutoReplySettings(context: Context?) {
         const val KEY_EXCLUDED_TALKERS_ENABLE = "excluded_talkers_enable"
         const val KEY_EXCLUDED_TALKERS = "excluded_talkers"
         const val KEY_AUTO_ACCEPT_ENABLE = "auto_accept_enable"
-        const val KEY_AUTO_ACCEPT_DELAY_MS = "auto_accept_delay_ms"
+        private const val KEY_FRIEND_REQUEST_MODE = "friend_request_mode"
         const val KEY_AUTO_ACCEPT_STEPS = "auto_accept_steps_v1"
-        const val KEY_AUTO_ACCEPT_TAG_ENABLE = "auto_accept_tag_enable"
-        const val KEY_AUTO_ACCEPT_TAG_NAME = "auto_accept_tag_name"
-        const val KEY_AUTO_ACCEPT_LABEL_NEW_FRIEND_ENABLE = "auto_accept_label_new_friend_enable"
-        const val KEY_AUTO_ACCEPT_LABEL_DATE_ENABLE = "auto_accept_label_date_enable"
-        const val KEY_AUTO_ACCEPT_LABEL_DATE_FORMAT = "auto_accept_label_date_format"
-        const val KEY_AUTO_ACCEPT_LABEL_EXISTING_ENABLE = "auto_accept_label_existing_enable"
-        const val KEY_AUTO_ACCEPT_LABEL_SELECTED_NAMES = "auto_accept_label_selected_names"
-        const val KEY_AUTO_ACCEPT_REMARK_NEW_FRIEND_ENABLE = "auto_accept_remark_new_friend_enable"
-        const val KEY_AUTO_ACCEPT_REMARK_NICKNAME_SUFFIX_ENABLE = "auto_accept_remark_nickname_suffix_enable"
-        const val KEY_AUTO_ACCEPT_REMARK_DATE_ENABLE = "auto_accept_remark_date_enable"
-        const val KEY_AUTO_ACCEPT_REMARK_DATE_FORMAT = "auto_accept_remark_date_format"
-        const val KEY_AUTO_ACCEPT_REMARK_CUSTOM_ENABLE = "auto_accept_remark_custom_enable"
-        const val KEY_AUTO_ACCEPT_REMARK_CUSTOM_TEXT = "auto_accept_remark_custom_text"
         const val KEY_GREET_ACCEPTED_ENABLE = "greet_accepted_enable"
-        const val KEY_GREET_ACCEPTED_DELAY_MS = "greet_accepted_delay_ms"
         const val KEY_GREET_ACCEPTED_STEPS = "greet_accepted_steps_v1"
-        const val KEY_GREET_ACCEPTED_TAG_ENABLE = "greet_accepted_tag_enable"
-        const val KEY_GREET_ACCEPTED_TAG_NAME = "greet_accepted_tag_name"
-        const val KEY_GREET_ACCEPTED_LABEL_NEW_FRIEND_ENABLE = "greet_accepted_label_new_friend_enable"
-        const val KEY_GREET_ACCEPTED_LABEL_DATE_ENABLE = "greet_accepted_label_date_enable"
-        const val KEY_GREET_ACCEPTED_LABEL_DATE_FORMAT = "greet_accepted_label_date_format"
-        const val KEY_GREET_ACCEPTED_LABEL_EXISTING_ENABLE = "greet_accepted_label_existing_enable"
-        const val KEY_GREET_ACCEPTED_LABEL_SELECTED_NAMES = "greet_accepted_label_selected_names"
-        const val KEY_GREET_ACCEPTED_REMARK_NEW_FRIEND_ENABLE = "greet_accepted_remark_new_friend_enable"
-        const val KEY_GREET_ACCEPTED_REMARK_NICKNAME_SUFFIX_ENABLE = "greet_accepted_remark_nickname_suffix_enable"
-        const val KEY_GREET_ACCEPTED_REMARK_DATE_ENABLE = "greet_accepted_remark_date_enable"
-        const val KEY_GREET_ACCEPTED_REMARK_DATE_FORMAT = "greet_accepted_remark_date_format"
-        const val KEY_GREET_ACCEPTED_REMARK_CUSTOM_ENABLE = "greet_accepted_remark_custom_enable"
-        const val KEY_GREET_ACCEPTED_REMARK_CUSTOM_TEXT = "greet_accepted_remark_custom_text"
         const val KEY_AI_API_KEY = "ai_api_key"
         const val KEY_AI_API_BASE = "ai_api_base"
         const val KEY_AI_API_PATH = "ai_api_path"

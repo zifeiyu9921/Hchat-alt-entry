@@ -110,9 +110,13 @@ class BSHAllocationExpression extends SimpleNode
         if ( hasBody )
         {
             BSHBlock body = (BSHBlock)jjtGetChild(2);
+            BshClassManager.AnonymousFactory factory = interpreter.getClassManager().anonymousFactory(type);
+            if (factory != null) {
+                This scripted = evaluateBody(type, body, callstack, interpreter);
+                return factory.create(Primitive.unwrap(args), scripted);
+            }
             if ( type.isInterface() )
-                return constructWithInterfaceBody(
-                    type, args, body, callstack, interpreter );
+                return evaluateBody(type, body, callstack, interpreter).getInterface(type);
             else
                 return constructWithClassBody(
                     type, args, body, callstack, interpreter );
@@ -214,8 +218,8 @@ class BSHAllocationExpression extends SimpleNode
         }
     }
 
-    private Object constructWithInterfaceBody(
-        Class<?> type, Object[] args, BSHBlock body,
+    private This evaluateBody(
+        Class<?> type, BSHBlock body,
         CallStack callstack, Interpreter interpreter )
         throws EvalError
     {
@@ -230,7 +234,7 @@ class BSHAllocationExpression extends SimpleNode
         // statical import fields from the interface so that code inside
         // can refer to the fields directly (e.g. HEIGHT)
         local.importStatic( type );
-        return local.getThis(interpreter).getInterface( type );
+        return local.getThis(interpreter);
     }
 
     private Object objectArrayAllocation(

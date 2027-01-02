@@ -349,7 +349,7 @@ open class AudioTransformBridge(
 
     fun getDuration(filePath: String?): Long {
         val path = validPath(filePath) ?: return 0L
-        return callLong("getDuration") { silkCodec.getDuration(path) } ?: 0L
+        return callLong("getDuration") { AacCodec.getDurationCompat(path, silkCodec, true).toLong() } ?: 0L
     }
 
     fun getDurationLimited(filePath: String?): Long {

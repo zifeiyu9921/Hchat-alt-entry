@@ -31,11 +31,13 @@ object ScriptNewFriendHook {
         if (observeApi != null && observeApi.isAvailable()) {
             runCatching { observeApi.install() }
             observeApi.subscribe { message ->
-                handleMessage(ScriptMessageBean(message))
+                if (WeChatMessageTypes.normalize(message.type) == 37) handleMessage(ScriptMessageBean(message))
             }
         } else {
             context.eventBus().subscribe(Events.MessageReceived::class.java) { event ->
-                handleMessage(ScriptMessageBean(event))
+                if (WeChatMessageTypes.normalize(event.msgType?.toIntOrNull() ?: 0) == 37) {
+                    handleMessage(ScriptMessageBean(event))
+                }
             }
         }
         installed = true
@@ -44,16 +46,7 @@ object ScriptNewFriendHook {
 
     fun handleMessage(message: ScriptMessageBean) {
         val event = parseNewFriend(message) ?: return
-        val now = System.currentTimeMillis()
-        cleanup(now)
-        registerVerifyAlias(event, now)
-        val key = dedupKey(event)
-        val previous = recentEvents[key]
-        if (previous != null && now - previous < DEDUP_WINDOW_MS) return
-        recentEvents[key] = now
-        trimCaches()
-        dispatchNative(event)
-        ScriptPluginRuntime.dispatchOnNewFriend(event.wxid, event.ticket, event.scene)
+        dispatchRequest(event)
     }
 
     fun resolveVerifyUsername(wxid: String?, ticket: String?, scene: Int): String {
@@ -116,6 +109,7 @@ object ScriptNewFriendHook {
                 contentValueString(values, "verifyticket"),
                 contentValueString(values, "verify_ticket")
             ),
+            fallbackRoom = contentValueString(values, "chatroomName"),
             fallbackScene = firstNotBlank(
                 contentValueString(values, "scene"),
                 contentValueString(values, "scence"),
@@ -123,13 +117,19 @@ object ScriptNewFriendHook {
                 contentValueString(values, "scene_id")
             )
         ) ?: return
+        dispatchRequest(event)
+    }
+
+    private fun dispatchRequest(event: NewFriendEvent) {
         val now = System.currentTimeMillis()
         cleanup(now)
         registerVerifyAlias(event, now)
         val key = dedupKey(event)
-        val previous = recentEvents[key]
-        if (previous != null && now - previous < DEDUP_WINDOW_MS) return
-        recentEvents[key] = now
+        synchronized(recentEvents) {
+            val previous = recentEvents[key]
+            if (previous != null && now - previous < DEDUP_WINDOW_MS) return
+            recentEvents[key] = now
+        }
         trimCaches()
         dispatchNative(event)
         ScriptPluginRuntime.dispatchOnNewFriend(event.wxid, event.ticket, event.scene)
@@ -171,6 +171,7 @@ object ScriptNewFriendHook {
         trustedSource: Boolean,
         fallbackWxid: String = "",
         fallbackTicket: String = "",
+        fallbackRoom: String = "",
         fallbackScene: String = ""
     ): NewFriendEvent? {
         if (raw.isBlank() && fallbackWxid.isBlank() && fallbackTicket.isBlank()) return null
@@ -217,7 +218,9 @@ object ScriptNewFriendHook {
             query(raw, "scene_id"),
             fallbackScene
         ).cleanXmlValue().toIntOrNull() ?: 0
-        return NewFriendEvent(wxid, verifyUsername, ticket, scene)
+        val room = firstNotBlank(attr(raw, "chatroomusername"), tag(raw, "chatroomusername"), fallbackRoom)
+            .cleanXmlValue().takeIf { it.endsWith("@chatroom") }.orEmpty()
+        return NewFriendEvent(wxid, verifyUsername, ticket, scene, room)
     }
 
     private fun isValidRequester(value: String): Boolean {
@@ -359,7 +362,8 @@ object ScriptNewFriendHook {
         val wxid: String,
         val verifyUsername: String,
         val ticket: String,
-        val scene: Int
+        val scene: Int,
+        val room: String = ""
     )
 
     private data class VerifyAlias(

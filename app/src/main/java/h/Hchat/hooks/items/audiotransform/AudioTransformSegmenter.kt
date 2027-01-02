@@ -34,6 +34,7 @@ internal object AudioTransformSegmenter {
         startMillis: Long = 0L,
         endMillis: Long? = null,
         cancelled: AtomicBoolean,
+        editPcm: ((File, Int) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): AudioTransformSegmentBatch {
         require(durationSeconds >= AudioTransformSettings.MIN_SPLIT_DURATION_SECONDS) {
@@ -83,6 +84,9 @@ internal object AudioTransformSegmenter {
                     val partSilk = File(workDir, "part_${index + 1}.silk")
                     val written = copyPart(input, partPcm, partBytes, cancelled)
                     check(written == partBytes) { "读取第 ${index + 1} 段音频失败" }
+                    editPcm?.invoke(partPcm, decode.sampleRate)
+                    val outputBytes = if (editPcm == null) written else partPcm.length()
+                    checkCancelled(cancelled)
                     val code = bridge.pcmToSilk(
                         partPcm.absolutePath,
                         partSilk.absolutePath,
@@ -101,7 +105,7 @@ internal object AudioTransformSegmenter {
                     }
                     segments += AudioTransformSegment(
                         file = partSilk,
-                        durationMillis = durationMillis(written, bytesPerSecond)
+                        durationMillis = durationMillis(outputBytes, bytesPerSecond)
                     )
                     remaining -= written
                 }

@@ -1,13 +1,13 @@
 package h.Hchat.hooks.items.fakelocation
 
 import android.content.Context
-import de.robv.android.xposed.XC_MethodHook
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
-import h.Hchat.hooks.core.BaseFeature
+import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.core.LiveHookFeature
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
@@ -17,7 +17,10 @@ import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 
-class FakeLocationFeature : BaseFeature() {
+class FakeLocationFeature : LiveHookFeature(
+    FakeLocationSettings.PREFS_NAME,
+    FakeLocationSettings.KEY_ENABLE
+) {
     private var hooker: FakeLocationHooker? = null
 
     override fun featureId(): String = ID
@@ -26,20 +29,30 @@ class FakeLocationFeature : BaseFeature() {
 
     override fun onFeatureInit(context: FeatureContext) {
         registerSettingsProvider(FakeLocationSettingsProvider())
+        subscribe(Events.DexReady::class.java) {
+            if (isEnabled(context.hostContext())) scheduleInstall(context)
+        }
     }
 
-    override fun onFeatureInstall(context: FeatureContext) {
+    override fun enabled(context: FeatureContext): Boolean = isEnabled(context.hostContext())
+
+    override fun installHooks(context: FeatureContext): Boolean {
         hooker = FakeLocationHooker(context, ::logFeatureError)
-        scheduleInstall()
-        subscribe(Events.DexReady::class.java) { scheduleInstall() }
+        if (!installCached(context.hostContext(), context.hostClassLoader())) {
+            scheduleInstall(context)
+        }
+        return true
     }
 
-    override fun onFeatureDestroy(context: FeatureContext) {
+    override fun onHooksDisabled(context: FeatureContext) {
+        DexInstallScheduler.cancel(ID)
+        FakeLocationProcessHooker.clear()
         hooker = null
     }
 
-    private fun scheduleInstall() {
+    private fun scheduleInstall(context: FeatureContext) {
         DexInstallScheduler.schedule(ID, name(), stage = DexInstallScheduler.Stage.BRIDGE) {
+            if (!isEnabled(context.hostContext())) return@schedule true
             hooker?.install() == true
         }
     }
@@ -51,7 +64,7 @@ class FakeLocationFeature : BaseFeature() {
     companion object {
         const val ID = "fake_location"
         internal const val CACHE_PREFS_NAME = "Hchat_fake_location_method_cache"
-        internal const val CACHE_LOCATION_CALLBACKS = "location_callbacks_v1"
+        internal const val CACHE_LOCATION_CALLBACKS = "location_callbacks_v2"
 
         @JvmStatic
         fun isEnabled(context: Context?): Boolean {
@@ -61,7 +74,7 @@ class FakeLocationFeature : BaseFeature() {
         }
 
         @JvmStatic
-        fun installAppBrandProcessHook(context: Context, classLoader: ClassLoader): Boolean {
+        fun installCached(context: Context, classLoader: ClassLoader): Boolean {
             val prefs = DexMethodCache.prefs(context, CACHE_PREFS_NAME)
             val runtimeKey = DexMethodCache.runtimeKey(context, classLoader)
             val callbacks = DexMethodCache.loadListCrossProcess(
@@ -70,7 +83,7 @@ class FakeLocationFeature : BaseFeature() {
                 classLoader,
                 CACHE_LOCATION_CALLBACKS
             ).filter(::isLocationCallback)
-            if (callbacks.isEmpty()) return false
+            if (callbacks.size < CALLBACK_ANCHORS.size) return false
             return FakeLocationProcessHooker.install(context, callbacks) { message, throwable ->
                 HLog.e("[Hchat:FakeLocation] $message", throwable)
             }
@@ -91,7 +104,8 @@ private class FakeLocationHooker(
         if (installed) return true
         val callbacks = locateLocationCallbacks()
         if (callbacks.isEmpty()) return false
-        installed = FakeLocationProcessHooker.install(context.hostContext(), callbacks, logger)
+        installed = FakeLocationProcessHooker.install(context.hostContext(), callbacks, logger) &&
+            callbacks.size >= CALLBACK_ANCHORS.size
         return installed
     }
 
@@ -104,7 +118,7 @@ private class FakeLocationHooker(
             FakeLocationFeature.CACHE_LOCATION_CALLBACKS
         )
             .filter(::isLocationCallback)
-            .takeIf { it.isNotEmpty() }
+            .takeIf { it.size >= CALLBACK_ANCHORS.size }
             ?.let { return it }
 
         val methods = LinkedHashSet<Method>()
@@ -126,9 +140,9 @@ private class FakeLocationHooker(
         }
 
         val result = methods.distinctBy { it.toGenericString() }
-        if (result.isEmpty()) {
+        if (result.size < CALLBACK_ANCHORS.size) {
             DexMethodCache.clear(cache, runtimeKey, FakeLocationFeature.CACHE_LOCATION_CALLBACKS)
-            logger("未找到微信定位回调方法", null)
+            logger("微信 ${WeChatApis.version()?.versionName()} 定位回调不完整: $result", null)
         } else {
             DexMethodCache.saveList(
                 cache,
@@ -139,20 +153,24 @@ private class FakeLocationHooker(
         }
         return result
     }
-
-    companion object {
-        private val CALLBACK_ANCHORS = listOf(
-            arrayOf("MicroMsg.SLocationListener"),
-            arrayOf("MicroMsg.SLocationListenerWgs84"),
-            arrayOf("MicroMsg.DefaultTencentLocationManager", "[mlocationListener]error:%d, reason:%s")
-        )
-    }
 }
+
+private val CALLBACK_ANCHORS = listOf(
+    arrayOf("MicroMsg.SLocationListener"),
+    arrayOf("MicroMsg.SLocationListenerWgs84"),
+    arrayOf("MicroMsg.DefaultTencentLocationManager", "[mlocationListener]error:%d, reason:%s")
+)
 
 private object FakeLocationProcessHooker {
     private val hookedCallbacks = ConcurrentHashMap.newKeySet<Method>()
     private val hookedGetters = ConcurrentHashMap.newKeySet<Method>()
     private val rejectedLocationClasses = ConcurrentHashMap.newKeySet<Class<*>>()
+
+    fun clear() {
+        hookedCallbacks.clear()
+        hookedGetters.clear()
+        rejectedLocationClasses.clear()
+    }
 
     fun install(
         context: Context,
@@ -162,15 +180,12 @@ private object FakeLocationProcessHooker {
         callbacks.forEach { callback ->
             if (!hookedCallbacks.add(callback)) return@forEach
             runCatching {
-                HookRegistry.get().hook(callback, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        runCatching {
-                            hookLocationGetters(context, param.args?.firstOrNull(), logger)
-                        }.onFailure {
-                            logger("虚拟定位运行时 Hook 失败", it)
-                        }
-                    }
-                })
+                val locationIndex = if (Modifier.isStatic(callback.modifiers)) 1 else 0
+                HookRegistry.get().intercept(callback, FakeLocationFeature.ID) { chain ->
+                    runCatching { hookLocationGetters(context, chain.getArg(locationIndex), logger) }
+                        .onFailure { logger("虚拟定位运行时 Hook 失败", it) }
+                    chain.proceed()
+                }
             }.onFailure {
                 hookedCallbacks.remove(callback)
                 logger("虚拟定位回调 Hook 安装失败: ${callback.toGenericString()}", it)
@@ -201,12 +216,9 @@ private object FakeLocationProcessHooker {
     private fun hookGetter(context: Context, method: Method, value: () -> Double) {
         if (!hookedGetters.add(method)) return
         runCatching {
-            HookRegistry.get().hook(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!FakeLocationFeature.isEnabled(context)) return
-                    param.result = value()
-                }
-            })
+            HookRegistry.get().intercept(method, "fake_location.getter") { chain ->
+                if (FakeLocationFeature.isEnabled(context)) value() else chain.proceed()
+            }
         }.onFailure {
             hookedGetters.remove(method)
             throw it
@@ -224,13 +236,19 @@ private object FakeLocationProcessHooker {
 }
 
 private fun isLocationCallback(method: Method): Boolean {
+    if (Modifier.isAbstract(method.modifiers) || method.returnType != Void.TYPE) return false
     val types = method.parameterTypes
-    return !Modifier.isAbstract(method.modifiers) &&
-        !Modifier.isStatic(method.modifiers) &&
-        method.name == "onLocationChanged" &&
-        method.returnType == Void.TYPE &&
-        types.size == 3 &&
-        types[0].name.contains("TencentLocation") &&
-        types[1] == Integer.TYPE &&
-        types[2] == String::class.java
+    val locationType = "com.tencent.map.geolocation.sapp.TencentLocation"
+    if (!Modifier.isStatic(method.modifiers)) {
+        return method.name == "onLocationChanged" && types.size == 3 &&
+            types[0].name == locationType && types[1] == Integer.TYPE && types[2] == String::class.java
+    }
+    // 8.0.81 的单次定位、连续定位及后台投递共用静态分发入口。
+    if (types.size != 5 || types[0] != method.declaringClass || types[1].name != locationType ||
+        types[2] != Integer.TYPE || types[3] != String::class.java) return false
+    val listener = KavaReflector.loadClass(
+        "com.tencent.map.geolocation.sapp.TencentLocationListener",
+        method.declaringClass.classLoader
+    ) ?: return false
+    return listener.isAssignableFrom(types[4])
 }

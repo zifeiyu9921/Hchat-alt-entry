@@ -7,6 +7,9 @@ const root = path.resolve(__dirname, '..');
 const output = fs.mkdtempSync(path.join(os.tmpdir(), 'hchat-voice-compat-'));
 const source = 'app/src/main/java/h/Hchat/';
 const dexFinder = fs.readFileSync(path.join(root, source, 'dexkit/DexFinder.java'), 'utf8');
+const aacCodec = fs.readFileSync(path.join(root, 'app/src/main/java/me/yun/silk/AacCodec.java'), 'utf8');
+const durationMethods = aacCodec.slice(aacCodec.indexOf('    public static int getDurationCompat('),
+    aacCodec.indexOf('    public static String getErrorMessage('));
 function method(name) {
     const start = dexFinder.indexOf('    private boolean ' + name + '(');
     const end = dexFinder.indexOf('\n    }', start);
@@ -23,8 +26,10 @@ const stubs = {
     'android/content/Context.java': 'package android.content; public class Context {}',
     'android/content/ContentValues.java': 'package android.content; public class ContentValues extends java.util.HashMap<String,Object> {}',
     'android/media/MediaMetadataRetriever.java': `package android.media; public class MediaMetadataRetriever {
-        public static final int METADATA_KEY_DURATION = 9;
-        public void setDataSource(String path) {} public String extractMetadata(int key) { return "1000"; }
+        public static final int METADATA_KEY_DURATION = 9, METADATA_KEY_HAS_AUDIO = 16;
+        public static String duration = "1000", hasAudio = "yes";
+        public void setDataSource(String path) {}
+        public String extractMetadata(int key) { return key == METADATA_KEY_HAS_AUDIO ? hasAudio : duration; }
         public void release() {}
     }`,
     'android/os/Looper.java': `package android.os; public class Looper {
@@ -42,7 +47,11 @@ const stubs = {
         public class DexFinder {
             ${dexFinder.match(/    public (?:Method|Class<\?>|Constructor<\?>) voice\w+;/g).join('\n')}
             private boolean voiceMessagePathLookupComplete;
-            private static final String CACHE_KEY = "cache.key";
+            ${dexFinder.match(/    private static final String CACHE_(?:COMPLETE|KEY|SNAPSHOT_VERSION_KEY|SNAPSHOT_VERSION) = .*;/g).join('\n')}
+            // Test runtime keys are single tokens, without optional process-specific suffixes.
+            private static class DexCacheIdentity {
+                static boolean sameRuntime(String first, String second) { return first.equals(second); }
+            }
             private final ClassLoader classLoader = getClass().getClassLoader();
             public String runtimeCacheKey = "version-77";
             public Cache cachePrefs = new Cache();
@@ -63,6 +72,8 @@ const stubs = {
             }
             public void saveMessagePathCache() {
                 Cache editor = cachePrefs.edit().putString(CACHE_KEY, runtimeCacheKey);
+                editor.putString(CACHE_SNAPSHOT_VERSION_KEY, CACHE_SNAPSHOT_VERSION);
+                editor.putBoolean(CACHE_COMPLETE, true);
                 ${fragment('            putMethod(editor, "voiceMessagePathMethod", voiceMessagePathMethod);',
                     '            putMethod(editor, "voiceFinishRecordMethod", voiceFinishRecordMethod);')}
             }
@@ -159,9 +170,11 @@ const stubs = {
             }
         }`,
     'me/yun/silk/SilkCodec.java': `package me.yun.silk; public class SilkCodec {
-        public int getFileType(String file) { return 1; } public long getDuration(String file) { return 1200; }
+        public static long duration = 1200;
+        public int getFileType(String file) { return 1; } public long getDuration(String file) { return duration; }
     }`,
-    'me/yun/silk/AacCodec.java': `package me.yun.silk; public class AacCodec {
+    'me/yun/silk/AacCodec.java': `package me.yun.silk; import android.media.MediaMetadataRetriever; public class AacCodec {
+        ${durationMethods}
         public static int autoToSilkCompat(String a, String b, SilkCodec c, int rate) { return -1; }
         public static int mp4ToSilk(String a, String b, SilkCodec c, int rate) { return -1; }
     }`,
